@@ -69,7 +69,8 @@ to the prior it is paired with.
 import jax.numpy as jnp
 from jax.lax import scan
 
-__all__ = ["wishart_step", "wishart_scan", "limiting_dof"]
+__all__ = ["wishart_step", "wishart_step_expected", "wishart_scan",
+           "limiting_dof"]
 
 
 def limiting_dof(delta):
@@ -103,6 +104,38 @@ def wishart_step(scale, n, error, Q, delta):
     """
     n_new = delta * n + 1.0
     scale_new = (jnp.outer(error, error) / Q + scale * (delta * n)) / n_new
+    return scale_new, n_new
+
+
+def wishart_step_expected(scale, n, expected_outer, delta):
+    """One update from the EXPECTED sufficient statistic, for a partly missing
+    observation.
+
+    The EM form of :func:`wishart_step`: ``outer(e, e) / Q`` is replaced by
+    its conditional expectation given what was observed, which the caller
+    supplies already divided by ``Q``. For an observed block ``o`` and missing
+    block ``m``, under the current estimate ``Sigma = scale``,
+
+        E[e e' | e_o] / Q = e_hat e_hat' / Q + [[0, 0], [0, Sigma_m|o]]
+
+    with ``e_hat_m = Sigma_mo Sigma_oo^-1 e_o`` and
+    ``Sigma_m|o = Sigma_mm - Sigma_mo Sigma_oo^-1 Sigma_om``.
+
+    Why not skip the step, or hold the missing block fixed: skipping every
+    step that is not fully observed means a wide panel with scattered gaps
+    almost never learns, and holding a missing series' correlations fixed
+    while the observed block moves can make the estimate indefinite. The
+    expected statistic is positive semi-definite, so the estimate stays
+    positive definite. For a missing series uncorrelated with the rest it adds
+    exactly ``Sigma_jj``: that series' variance estimate is unchanged while
+    its sum of squares grows by ``n_new / (delta n)``, the ``(n + 1) / n``
+    rule at ``delta = 1``.
+
+    With a complete observation, ``expected_outer = outer(e, e) / Q`` and this
+    is the same update as :func:`wishart_step` (same grouping, so bitwise).
+    """
+    n_new = delta * n + 1.0
+    scale_new = (expected_outer + scale * (delta * n)) / n_new
     return scale_new, n_new
 
 

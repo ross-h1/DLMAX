@@ -33,6 +33,9 @@ realised predictive performance.
   discount factors at all: each family carries three wingmen and the centre is
   moved by online gradient descent, so the adaptation rate is learned per
   series rather than chosen. This is the method of *Forecasting: Fast and Slow*.
+- **Random-walk models in the default** — a random walk with drift and, for
+  seasonal data, a seasonal random walk with drift compete with the wing under
+  the same model averaging. `diff_ar=False` runs the wing alone, as in the paper.
 - **Panel-scale** — vectorised across series; length-grouped batching handles
   unbalanced panels; optional Dask distribution across a cluster.
 - **Streaming API** — `fit` once, then `update` incrementally as new
@@ -133,7 +136,7 @@ forecast = model.forecast(h=12, level=[80, 95])
 print(forecast.head())
 ```
 
-`predict` returns a long-format DataFrame with the point forecast and the
+`forecast` returns a long-format DataFrame with the point forecast and the
 requested interval bounds per `(unique_id, ds)`.
 
 ### Streaming updates
@@ -156,16 +159,19 @@ forecast = model.forecast(h=12)  # forecast from the advanced state
 ```
 
 `fit(history)` then `update(new)` gives the same answer as `fit(history + new)`
-— the filter is sequential, so how the data is fed in cannot change the result.
+(to rounding) — the filter is sequential, so how the data is fed in cannot change
+the result.
 
 ## Key concepts
 
 - **`AutoFFS`** — the high-level estimator. Builds the model universe sized to
-  your data and exposes `fit` / `update` / `predict` for forecasting forward,
+  your data and exposes `fit` / `update` / `forecast` for forecasting forward,
   and `cross_validation` for rolling-origin backtests.
 - **Model universe** — the set of candidate DLMs being averaged. The default is
-  the **wing grid** (below). Pass `blocks=[...]` for a different model set, or
-  `blocks=[StaticBlock(...)]` for a fixed-discount universe.
+  the **wing grid** (below) plus the random-walk blocks: one at lag 1 and, when
+  `season_length > 1`, one at the seasonal lag. Pass `diff_ar=False` for the wing
+  alone, `blocks=[...]` for a different model set, or `blocks=[StaticBlock(...)]`
+  for a fixed-discount universe.
 - **Discount factor** — governs how quickly a model forgets: 1 never forgets,
   smaller adapts faster. The wing *learns* these. Separately, `dma_pdr` /
   `dma_mdr` govern how fast the *averaging* re-weights toward

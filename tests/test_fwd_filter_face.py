@@ -54,7 +54,8 @@ def _split(df):
 
 
 def _single():
-    return AutoFFS(season_length=PERIOD, warmup=PERIOD)
+    # the single-block wing (the default is [wing, diff-AR] since 0.4.0)
+    return AutoFFS(season_length=PERIOD, warmup=PERIOD, diff_ar=False)
 
 
 def _multi():

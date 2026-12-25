@@ -5,7 +5,7 @@ diverges for non-stationary AR coefficients. The guard reflects any AR root
 inside the unit circle before forecasting. These tests cover the paths that
 apply it:
 
-* ``multi_model_dlm.forecast_iterated`` — reached by ``AutoFFS.predict`` /
+* ``multi_model_dlm.forecast_iterated`` — reached by ``StaticFFS.predict`` /
   ``AutoFFSUniverse.forecast`` / direct callers — now flips in numpy before
   forecasting.
 * the multi-window CV emit-scan — flips in-jax over only the ~5q TVAR rows

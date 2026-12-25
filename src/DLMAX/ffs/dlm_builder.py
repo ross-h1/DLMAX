@@ -479,15 +479,16 @@ class LocalTrend(Component):
     damping : float, default 1.0
         Trend damping factor. Allowed range [0, 1].
     multiplicative : bool or sequence of bool, default False
-        If True, the trend slot (only) is flagged multiplicative. A list
-        (e.g. ``[False, True]``) sweeps both at ``compile_universe`` time,
-        mirroring ``Fourier.multiplicative``; a scalar (the default) leaves
-        behaviour unchanged.
-        Note: multiplicative trend is not exercised by current
-        ``Mcomp_DLM`` and is not covered by equivalence tests against
-        the existing baseline. h-step forecasts for multiplicative
-        trend likely require multi-horizon model allocation to behave
-        well — flagged for future work.
+        **Must be False** (or a list of False); ``True`` raises
+        ``NotImplementedError``. Marking the trend slot multiplicative in
+        the observation function is a no-op, because the trend's ``F`` entry
+        is 0: the trend reaches ``y`` only through ``G``. It was accepted and
+        silently ignored before 0.4.0, and ``mult_comps`` was set, which
+        marked the model as approximate to the smoother for no effect. A real
+        multiplicative trend makes the evolution nonlinear and needs a
+        state-dependent ``G`` linearised in the time update, the ``G``
+        counterpart of ``F_fn``. That is future work; the parameter is kept
+        so that it can arrive without an API change.
     m0, C0 : optional arrays
         User-supplied prior at t=-1. ``m0`` has shape ``(n, 2)``.
         ``C0`` has shape ``(n, 2, 2)``.
@@ -560,6 +561,23 @@ class LocalTrend(Component):
                     )
             # Decided per-cell at resolve time.
             self.multiplicative = None
+        requested = (bool(self._multiplicative_value)
+                     if self._multiplicative_kind == "scalar"
+                     else any(self._multiplicative_value))
+        if requested:
+            raise NotImplementedError(
+                f"LocalTrend({name!r}): multiplicative=True is not supported. "
+                "The flag would mark the trend slot multiplicative in the "
+                "observation function, but the trend's F entry is 0, so it "
+                "would change nothing: it reaches y only through G (level += "
+                "damping * trend). A genuine multiplicative trend makes the "
+                "EVOLUTION nonlinear and needs a state-dependent G linearised "
+                "in the time update, the G counterpart of how F_fn handles "
+                "multiplicative seasonality, which is not implemented. Leaving "
+                "the flag set would also mark the model as approximate to the "
+                "smoother, for no gain. For multiplicative growth, model the "
+                "log of the series, or use a multiplicative error "
+                "(set_error(power=0)).")
         self._m0_user = m0
         self._C0_user = C0
 
@@ -1170,14 +1188,34 @@ class AR(Regressors):
         ``(n_series, order, order)``. Use for a bespoke shrinkage pattern (e.g.
         geometric rather than harmonic lag decay, or prior mass on a seasonal
         lag). Both must be given together.
+    lags : sequence of int, optional
+        Put coefficients on THESE lags only: ``AR("ar", lags=[7])`` is one
+        coefficient on :math:`y_{t-7}`, ``lags=[1, 12]`` two, with nothing in
+        between. The state carries ``len(lags)`` coefficients while the lag
+        history is ``max(lags)`` deep, so a seasonal lag costs one state rather
+        than ``period``. ``order`` is then ``max(lags)`` and may be omitted.
+        Contiguous lags ``1..p`` are exactly ``order=p``. Grid engine only
+        (:class:`~DLMAX.ffs.grid_block.GridBlock`); the ``DLM.compile`` /
+        multi-model engine (StaticBlock, ComponentBlock, AutoFFSLegacy)
+        refuses a sparse lag set rather than fill the gaps silently.
     """
 
     is_autoregressive = True
 
-    def __init__(self, name, order, disc_rate=0.99, minnesota_lambda=0.2,
-                 period=None, seasonal_weight=0.5, anchor=1.0, m0=None, C0=None):
-        super().__init__(name=name, n_regs=order, disc_rate=disc_rate, damping=1.0,
-                         m0=m0, C0=C0)
+    def __init__(self, name, order=None, disc_rate=0.99, minnesota_lambda=0.2,
+                 period=None, seasonal_weight=0.5, anchor=1.0, m0=None, C0=None,
+                 lags=None):
+        if lags is not None:
+            order = max(int(L) for L in lags) if order is None else order
+        lags = _normalise_ar_lags(name, order, lags)
+        if order is None:
+            raise ValueError(f"AR({name!r}): give order= or lags=.")
+        super().__init__(name=name,
+                         n_regs=int(order) if lags is None else len(lags),
+                         disc_rate=disc_rate, damping=1.0, m0=m0, C0=C0)
+        #: The lags carrying a coefficient, ascending, or ``None`` for the
+        #: contiguous ``1..order`` (the default, and how ``lags=[1..p]`` is stored).
+        self.lags = lags
         if not minnesota_lambda > 0:
             raise ValueError(
                 f"AR({name!r}): minnesota_lambda must be > 0, got {minnesota_lambda}."
@@ -1200,6 +1238,8 @@ class AR(Regressors):
         if user is not None:
             return user
         n, p, lam = ctx.n_series, self.n_regs, self.minnesota_lambda
+        if self.lags is not None:
+            return self._sparse_minnesota(n, lam)
         lag_var = (lam / jnp.arange(1, p + 1)) ** 2            # Minnesota (lambda/k)^2
         m0 = jnp.zeros((n, p))
         if self.period is None:
@@ -1220,16 +1260,50 @@ class AR(Regressors):
     def diffuse_prior(self, ctx):
         return self.elicit_prior(ctx)
 
+    def _sparse_minnesota(self, n, lam):
+        """Minnesota prior over a sparse lag set: sd ``lam / k`` on lag ``k``,
+        the anchor on lag 1 (or split with the seasonal lag, as the dense prior
+        does) when those lags are present, 0 elsewhere."""
+        idx = {L: i for i, L in enumerate(self.lags)}
+        lag_var = (lam / jnp.asarray(self.lags, dtype=float)) ** 2
+        m0 = jnp.zeros((n, len(self.lags)))
+        seas = self.period if self.period in idx else None
+        if 1 in idx and seas is None:
+            m0 = m0.at[:, idx[1]].set(self.anchor)
+        elif seas is not None:
+            sw = self.seasonal_weight
+            if 1 in idx:
+                m0 = m0.at[:, idx[1]].set(self.anchor * (1.0 - sw))
+                lag_var = lag_var.at[idx[seas]].set(lag_var[idx[1]])
+            m0 = m0.at[:, idx[seas]].set(self.anchor * (sw if 1 in idx else 1.0))
+        C0 = jnp.broadcast_to(jnp.diag(lag_var), (n,) + lag_var.shape * 2)
+        return m0, C0
+
     def _resolve(self, cell_for_component: dict):
         return AR(
             name=self.name,
-            order=self.n_regs,
+            order=self.order,
             disc_rate=cell_for_component.get("disc_rate", self._disc_rate_value),
             minnesota_lambda=self.minnesota_lambda,
             period=self.period,
             seasonal_weight=self.seasonal_weight,
             anchor=self.anchor,
+            lags=self.lags,
         )
+
+
+def _normalise_ar_lags(name, order, lags):
+    """``lags`` as an ascending tuple, or ``None`` when it is the contiguous
+    ``1..p`` (so ``lags=[1, 2, 3]`` IS ``order=3``, bit for bit)."""
+    if lags is None:
+        return None
+    lags = tuple(sorted({int(L) for L in lags}))
+    if not lags or lags[0] < 1:
+        raise ValueError(f"AR({name!r}): lags must be positive integers, got {lags}.")
+    if order is not None and int(order) != lags[-1]:
+        raise ValueError(f"AR({name!r}): order={order} disagrees with "
+                         f"max(lags)={lags[-1]}; give one or the other.")
+    return None if lags == tuple(range(1, lags[-1] + 1)) else lags
 
 
 # ---------------------------------------------------------------------------
@@ -1653,6 +1727,12 @@ class DLM:
         result.is_autoregressive = any(
             getattr(c, "is_autoregressive", False) for c in regression
         )
+        if any(getattr(c, "lags", None) is not None for c in regression):
+            raise NotImplementedError(
+                "AR(lags=...) with a sparse lag set runs on the grid engine only "
+                "(GridBlock); the DLM.compile / multi-model engine (StaticBlock, "
+                "ComponentBlock, AutoFFSLegacy) builds lags 1..order. Use "
+                "AR(order=p) here.")
 
         # Adapt/Wing: online RTRL discount learning happens inside fwd_filter, so
         # a discount-learning model looks like any other to the caller.

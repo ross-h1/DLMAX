@@ -51,8 +51,31 @@ from DLMAX.ffs.discount_grid import (
     DMA_PRIOR,
     build_grid,
     lag_design,
+    select_lags,
     run_grid_rolling_batch,
 )
+
+def _ffill_lag_source(a):
+    """``a`` ``(T, q)`` with each column's NaN carried forward from its last
+    observation, and the leading NaN (pre-sample / pre-launch) filled with its
+    first observation. An all-NaN column stays NaN. Clean data comes back
+    unchanged, which keeps an ``lag_fill="ffill"`` block bit-identical to a
+    zero-free history of ``y_0``."""
+    a = np.array(a, dtype=float, copy=True)
+    if not np.isnan(a).any():
+        return a
+    T = a.shape[0]
+    ok = np.isfinite(a)
+    idx = np.where(ok, np.arange(T)[:, None], 0)
+    np.maximum.accumulate(idx, axis=0, out=idx)
+    a = np.take_along_axis(a, idx, axis=0)            # forward fill (row 0 may be NaN)
+    first = np.argmax(ok, axis=0)                     # first finite row per column
+    has = ok.any(axis=0)
+    lead = np.arange(T)[:, None] < first[None, :]
+    fv = a[first, np.arange(a.shape[1])]
+    a = np.where(lead & has[None, :], fv[None, :], a)
+    return a
+
 
 class GridBlock:
     """The adaptive-discount grid presented as a block.
@@ -76,8 +99,25 @@ class GridBlock:
                  decouple_trend: bool = False, learn_dma: bool = False,
                  dma_prior=None, couple_sd=None, seasonal_prior=None,
                  regression_prior=None,
-                 adapt_guard=ADAPT_GUARD_DEFAULT, disc_init=None, clip=None):
+                 adapt_guard=ADAPT_GUARD_DEFAULT, disc_init=None, clip=None,
+                 lr_level: float = 0.05, lr_worker: float = 0.05,
+                 lr_decay=None, lr_floor: float = 0.0, lag_fill=None):
         self._grid = grid
+        # How an AUTOREGRESSIVE tail's lag source treats what it has not seen.
+        # None (the default, and the legacy convention): pre-sample lags are 0 and
+        # a missing observation propagates NaN through the lags it feeds.
+        # "ffill": pre-sample lags are the series' first observation and a
+        # missing value is carried forward from the last one -- what a pinned
+        # phi = 1 needs (DLMAX.ffs.diff_ar), where a zero lag reads as y = 0.
+        if lag_fill not in (None, "ffill"):
+            raise ValueError(f"lag_fill must be None or 'ffill', got {lag_fill!r}")
+        self.lag_fill = lag_fill
+        # RTRL step size and its optional 1/t decay. lr_decay=None is the constant
+        # rate every published run used, and is the bit-exact path.
+        self.lr_level = lr_level
+        self.lr_worker = lr_worker
+        self.lr_decay = lr_decay
+        self.lr_floor = lr_floor
         self.period = period
         self.warmup = warmup
         self.offset = offset
@@ -141,7 +181,9 @@ class GridBlock:
               learn_dma=False, dma_prior=None, couple_trend=False, couple_sd=None,
               period2=None, n_comps2=None, seasonal_prior=None,
               regression_prior=None,
-              adapt_guard=ADAPT_GUARD_DEFAULT, clip=None):
+              adapt_guard=ADAPT_GUARD_DEFAULT, clip=None,
+              lr_level: float = 0.05, lr_worker: float = 0.05,
+              lr_decay=None, lr_floor: float = 0.0):
         """Construct the grid taxonomy for ``period`` and wrap it as a block.
 
         ``var_powers`` (see :func:`~DLMAX.ffs.discount_grid.build_grid`): ``None``
@@ -161,7 +203,45 @@ class GridBlock:
                    learn_dma=learn_dma, dma_prior=dma_prior, couple_sd=couple_sd,
                    seasonal_prior=seasonal_prior,
                    regression_prior=regression_prior, adapt_guard=adapt_guard,
-                   clip=clip)
+                   clip=clip, lr_level=lr_level, lr_worker=lr_worker,
+                   lr_decay=lr_decay, lr_floor=lr_floor)
+
+    @classmethod
+    def build_diff_ar(cls, lag, *, warmup, var_powers=None, offset: float = 1.0,
+                      pdr: float = DMA_PDR, mdr: float = DMA_MDR, dma_c: float = DMA_C,
+                      additive_logscore=False, disc_prior=None, learn_dma=False,
+                      dma_prior=None, seasonal_prior=None,
+                      adapt_guard=ADAPT_GUARD_DEFAULT,
+                      lr_level: float = 0.05, lr_worker: float = 0.05,
+                      lr_decay=None, lr_floor: float = 0.0):
+        """The differenced-AR block for ONE lag (:mod:`DLMAX.ffs.diff_ar`): one
+        family per error law, a local level on the lag-``lag`` differences with
+        ``phi`` pinned at 1 -- lag 1 a random walk with drift, lag ``m`` a
+        seasonal random walk with drift. Each family's state is 2 wide (drift +
+        ``phi``) whatever the lag. :func:`~DLMAX.ffs.diff_ar.diff_ar_blocks` builds
+        one block per lag, which is how the default wing uses it.
+
+        Its own discount boxes (drift ``DRIFT_CLIP``, AR ``AR_CLIP``), AR discount
+        prior (``REGRESSION_PRIOR``) and ``lag_fill="ffill"`` are part of the
+        model and fixed here; the rest should be the wing's, so the blocks learn
+        and combine alike under the union DMA."""
+        from DLMAX.ffs import diff_ar as _da
+        if isinstance(lag, (list, tuple)):
+            if len(lag) != 1:
+                raise ValueError(
+                    f"build_diff_ar takes ONE lag (a block shares one lag design); "
+                    f"got {list(lag)}. Use DLMAX.ffs.diff_ar.diff_ar_blocks(lags, ...) "
+                    "for one block per lag.")
+            lag = lag[0]
+        return cls(_da.diff_ar_grid(int(lag), var_powers), period=None,
+                   warmup=warmup, offset=offset, pdr=pdr, mdr=mdr, dma_c=dma_c,
+                   additive_logscore=additive_logscore, disc_prior=disc_prior,
+                   learn_dma=learn_dma, dma_prior=dma_prior,
+                   seasonal_prior=seasonal_prior,
+                   regression_prior=_da.REGRESSION_PRIOR, adapt_guard=adapt_guard,
+                   clip={"level": _da.DRIFT_CLIP, "regression": _da.AR_CLIP},
+                   lr_level=lr_level, lr_worker=lr_worker, lr_decay=lr_decay,
+                   lr_floor=lr_floor, lag_fill="ffill")
 
     # -- block shape -----------------------------------------------------------
     @property
@@ -205,6 +285,30 @@ class GridBlock:
         return widths.pop() if widths else 0
 
     @property
+    def ar_lags(self):
+        """An AR tail's SPARSE lags (``AR(lags=...)``), ascending, or ``None``
+        for the contiguous ``1..n_regs``. Families must agree: they share one
+        design."""
+        got = {m.ar_lags for _n, m, _c in self._grid}
+        if len(got) > 1:
+            raise ValueError(f"families disagree on the AR lags: {sorted(got, key=str)}. "
+                             "A block shares one lag design; put each lag set in "
+                             "its own block.")
+        return got.pop() if got else None
+
+    @property
+    def lag_depth(self) -> int:
+        """How many trailing observations an AR tail reads: ``max(ar_lags)``,
+        or ``n_regs`` for contiguous lags."""
+        lags = self.ar_lags
+        return int(lags[-1]) if lags else self.n_regs
+
+    def _select(self, design):
+        """The coefficient-bearing columns of a dense ``(..., lag_depth)`` lag
+        design (identity for contiguous lags)."""
+        return select_lags(design, self.ar_lags)
+
+    @property
     def is_autoregressive(self) -> bool:
         """Whether the tail is AUTOREGRESSIVE (its own lagged observations)
         rather than EXOGENOUS (a caller-supplied design).
@@ -229,7 +333,8 @@ class GridBlock:
 
     @property
     def seed_lags(self):
-        """``(q, n_regs)`` most-recent-first ``[y_t, y_{t-1}, ...]``, or ``None``.
+        """``(q, lag_depth)`` most-recent-first ``[y_t, y_{t-1}, ...]``, or ``None``.
+        (``lag_depth`` is ``n_regs`` unless the lags are sparse.)
 
         What :func:`~DLMAX.dlm_core.iterated_obs_forecast` wants to seed an AR
         forecast at this block's current origin. Derived from the held buffer
@@ -238,7 +343,7 @@ class GridBlock:
         """
         if self._lags is None or not self.n_regs:
             return None
-        return np.asarray(self._lags)[::-1].T          # (n_regs, q) -> (q, n_regs)
+        return np.asarray(self._lags)[::-1].T          # (depth, q) -> (q, depth)
 
     def _update_lags(self, ys):
         """Absorb ``ys`` ``(T, q)`` into the trailing-observation buffer.
@@ -254,12 +359,19 @@ class GridBlock:
         observations would be stored, padded and persisted without ever being
         read.
         """
-        r = self.n_regs
-        if not r or not self.is_autoregressive:
+        if not self.n_regs or not self.is_autoregressive:
             return
+        r = self.lag_depth
         a = np.asarray(ys, dtype=float)
         prev = (np.zeros((0, a.shape[1])) if self._lags is None
                 else np.asarray(self._lags, dtype=float))
+        if self.lag_fill == "ffill":
+            buf = np.concatenate([prev, a], axis=0)
+            if buf.shape[0] < r:
+                buf = np.concatenate(
+                    [np.full((r - buf.shape[0], buf.shape[1]), np.nan), buf], axis=0)
+            self._lags = _ffill_lag_source(buf)[-r:]
+            return
         buf = np.concatenate([prev, a], axis=0)[-r:]
         if buf.shape[0] < r:                      # first call, fewer rows than lags
             buf = np.concatenate(
@@ -275,8 +387,15 @@ class GridBlock:
         very first chunk and wrong for every one after it. A universe that fits
         then updates would otherwise silently blank the tail at each origin.
         """
-        return lag_design(jnp.asarray(np.asarray(ys, dtype=float)),
-                          self.n_regs, history=self._lags)
+        a = np.asarray(ys, dtype=float)
+        r = self.lag_depth
+        if self.lag_fill == "ffill":
+            hist = (np.full((r, a.shape[1]), np.nan) if self._lags is None
+                    else np.asarray(self._lags, dtype=float))
+            ext = _ffill_lag_source(np.concatenate([hist, a], axis=0))
+            return self._select(lag_design(jnp.asarray(ext[r:]), r,
+                                           history=jnp.asarray(ext[:r])))
+        return self._select(lag_design(jnp.asarray(a), r, history=self._lags))
 
     @property
     def model_indicator(self):
@@ -328,11 +447,24 @@ class GridBlock:
                 raise ValueError(
                     "an AR tail builds its own design from the y stream; "
                     "supplying `regressors` would silently override it.")
-            xs = lag_design(a[:T], r)                        # (T, q, r)
-            # seed at step t is [y_t, y_{t-1}, ...] -- lag_design shifted by one,
-            # i.e. the same array with y_t prepended. Reuse it rather than
-            # re-deriving the indexing.
-            sl = lag_design(a[:T + 1], r)[1:]                # (T, q, r)
+            # the seed spans the whole lag history; the filter design only the
+            # coefficient-bearing lags (the same thing unless the lags are sparse)
+            r = self.lag_depth
+            if self.lag_fill == "ffill":
+                # Filled once over the whole panel: the fill is causal forward
+                # (carry the last value) and fills only the LEADING gap backward
+                # (with the first observation), as the streaming path does.
+                ext = _ffill_lag_source(np.concatenate(
+                    [np.full((r, a.shape[1]), np.nan), np.asarray(a)], axis=0))
+                hist, src = jnp.asarray(ext[:r]), jnp.asarray(ext[r:])
+                xs = self._select(lag_design(src[:T], r, history=hist))
+                sl = lag_design(src[:T + 1], r, history=hist)[1:]
+            else:
+                xs = self._select(lag_design(a[:T], r))      # (T, q, n_regs)
+                # seed at step t is [y_t, y_{t-1}, ...] -- lag_design shifted by
+                # one, i.e. the same array with y_t prepended. Reuse it rather
+                # than re-deriving the indexing.
+                sl = lag_design(a[:T + 1], r)[1:]            # (T, q, r)
             return (jnp.transpose(xs, (1, 0, 2)),            # -> (q, T, r)
                     None,
                     jnp.transpose(sl, (1, 0, 2)))
@@ -386,6 +518,10 @@ class GridBlock:
             dma_prior=self.dma_prior if self.dma_prior is not None else DMA_PRIOR,
             clip=getattr(self, "clip", None),
             disc_init=getattr(self, "disc_init", None),
+            lr_level=getattr(self, "lr_level", 0.05),
+            lr_worker=getattr(self, "lr_worker", 0.05),
+            lr_decay=getattr(self, "lr_decay", None),
+            lr_floor=getattr(self, "lr_floor", 0.0),
             xs=xs, xh=xh, seed_lags=sl,
         )
 
@@ -419,6 +555,10 @@ class GridBlock:
             dma_prior=self.dma_prior if self.dma_prior is not None else DMA_PRIOR,
             clip=getattr(self, "clip", None),
             disc_init=getattr(self, "disc_init", None),
+            lr_level=getattr(self, "lr_level", 0.05),
+            lr_worker=getattr(self, "lr_worker", 0.05),
+            lr_decay=getattr(self, "lr_decay", None),
+            lr_floor=getattr(self, "lr_floor", 0.0),
             xs=xs, xh=xh, seed_lags=sl,
         )
         M = int(blk["F"].shape[2])
@@ -454,7 +594,11 @@ class GridBlock:
                 regression_prior=getattr(self, "regression_prior", None),
                 adapt_guard=self.adapt_guard,
                 disc_init=getattr(self, "disc_init", None),
-                clip=getattr(self, "clip", None), **_dp)
+                clip=getattr(self, "clip", None),
+                lr_level=getattr(self, "lr_level", 0.05),
+                lr_worker=getattr(self, "lr_worker", 0.05),
+                lr_decay=getattr(self, "lr_decay", None),
+                lr_floor=getattr(self, "lr_floor", 0.0), **_dp)
         return self._static
 
     def scan_filter(self, ys, wing_centre=None, component_priors=None,
@@ -565,7 +709,7 @@ class GridBlock:
         elif self.n_regs and self.is_autoregressive:
             # this step's lag row is [y_{t-1}, y_{t-2}, ...] — the buffer, which
             # holds observations up to t-1, reversed to most-recent-first.
-            xt = jnp.asarray(self.seed_lags)
+            xt = self._select(jnp.asarray(self.seed_lags))
         else:
             xt = None
         out = grid_stream_step(
@@ -580,7 +724,7 @@ class GridBlock:
         self._t += 1
         return self
 
-    def forecast(self, h, exog_future=None, seed_lags=None):
+    def forecast(self, h, exog_future=None, seed_lags=None, exog_future_var=None):
         """h-step forecast from the current carry (no re-filtering). Returns
         ``(loc, sd, components)`` — ``(q, h)`` combined + the per-worker
         predictives (``LOCc``/``QHc``/``NUc``/``Wc``) for the union DMA.
@@ -597,17 +741,66 @@ class GridBlock:
         persisted with the block, and nothing outside it knows the y stream.
         The default applies only to an autoregressive tail — defaulting it for an
         EXOGENOUS one would quietly feed the model's own forecasts back in as
-        though they were the caller's regressors."""
+        though they were the caller's regressors.
+
+        ``exog_future_var`` ``(q, h, n_regs)`` is the future rows' own forecast
+        variance, for a STOCHASTIC regressor -- one that is itself a forecast.
+        ``None`` (the default) treats ``exog_future`` as known, as before. It
+        widens the predictive by the shared ``_regressor_var_prop`` term, and is
+        refused without ``exog_future`` or for a tail that is not exogenous,
+        where it would have nothing to attach to."""
         from DLMAX.ffs.discount_grid import grid_stream_forecast
         if self._carry is None:
             raise RuntimeError("GridBlock.forecast before scan_filter (no carry).")
         xh = (None if exog_future is None
               else jnp.asarray(np.asarray(exog_future, dtype=float)))
+        xv = None
+        if exog_future_var is not None:
+            if xh is None or not self.n_regs or self.is_autoregressive:
+                raise ValueError(
+                    "exog_future_var needs exog_future and an EXOGENOUS "
+                    "regression tail: it is the variance of those future rows, "
+                    "so without them it would go nowhere.")
+            xv = jnp.asarray(np.asarray(exog_future_var, dtype=float))
+            if xv.shape != xh.shape:
+                raise ValueError(
+                    f"exog_future_var must match exog_future's shape "
+                    f"{tuple(xh.shape)}; got {tuple(xv.shape)}.")
+            if not bool(jnp.all(jnp.isfinite(xv) & (xv >= 0))):
+                raise ValueError("exog_future_var must be finite and >= 0.")
         if seed_lags is None and xh is None and self.n_regs and self.is_autoregressive:
             seed_lags = self.seed_lags
         sl = (None if seed_lags is None
               else jnp.asarray(np.asarray(seed_lags, dtype=float)))
-        return grid_stream_forecast(self._ensure_static(), self._carry, h, xh, sl)
+        return grid_stream_forecast(self._ensure_static(), self._carry, h, xh, sl,
+                                    xv)
+
+    def origin_state(self):
+        """Read-only: every worker's forecast-origin state and the DMA weights.
+
+        Returns the dict of :func:`~DLMAX.ffs.discount_grid.grid_origin_state`:
+        ``"state"`` maps each key of
+        :func:`~DLMAX.ffs.discount_grid.origin_state` (``m``, ``C``, ``s``,
+        ``nu``, the EFFECTIVE discount ``disc``, ``beta``, ``F``, ``G``,
+        ``mc``, ``var_power``) to an array laid out ``(q, M, ...)``, in the
+        worker order of :meth:`forecast`'s components. ``"Wc"`` holds the
+        ``(q, M)`` DMA weights. ``"n_regs"`` and ``"reg_offset"`` describe the
+        regression tail. ``C`` is on the observation scale: it includes ``s``.
+
+        :func:`~DLMAX.ffs.discount_grid.forecast_from_state`, applied to one
+        series' and worker's slice of ``state``, reproduces this block's
+        per-worker forecast exactly, since :meth:`forecast` is that function
+        applied to the same state. That is the seam for a caller who needs
+        what :meth:`forecast` does not return: many regressor scenarios at
+        once (``jax.vmap`` it over ``xh``) or sampled paths. The block's
+        ``seed_lags`` (an AR tail's own trailing observations) are on
+        :attr:`seed_lags`. Nothing here modifies the block.
+        """
+        from DLMAX.ffs.discount_grid import grid_origin_state
+        if self._carry is None:
+            raise RuntimeError(
+                "GridBlock.origin_state before scan_filter (no carry).")
+        return grid_origin_state(self._ensure_static(), self._carry)
 
     def append_series(self, other):
         """Concatenate another GridBlock's carry along the series (q) axis.

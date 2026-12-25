@@ -18,7 +18,7 @@ from jax import config, device_put, grad, jit, value_and_grad, vmap
 from jax.sharding import NamedSharding, PartitionSpec as P
 from jax.lax import scan
 from jax.numpy.linalg import svd
-from jax.scipy.linalg import block_diag
+from jax.scipy.linalg import block_diag, solve_triangular
 import jax.scipy.stats as stats
 from typing import NamedTuple
 from jax.tree_util import Partial
@@ -1997,7 +1997,7 @@ class multi_model_dlm(object):
         # recursion Q_j = s + sum (phi_k^2 + Var phi_k) Q_{j-k} cannot diverge
         # for near-unit-root / explosive coefficients. numpy over only the TVAR
         # rows (reg_mask) — not inside a lax.scan here, so the C-loop root solve
-        # is fine — covering AutoFFS.predict, AutoFFSUniverse.forecast and direct
+        # is fine — covering StaticFFS.predict, AutoFFSUniverse.forecast and direct
         # callers. G_ar = I, so the flipped block propagates unchanged.
         if AR_STATIONARITY_EPS is not None and n_reg > 0:
             rm = np.asarray(
@@ -2425,8 +2425,30 @@ def var_scale_fn(f, var_power, var_floor=1e-12):
 
     ``var_power``: 0 → log transform, 0.5 → sqrt, 0.25 → compound Poisson,
     1 → no transform.
+
+    ``jnp.abs`` goes before the exponentiation, not after (a pinned invariant).
+
+    The base is replaced by a CONSTANT wherever the exponent is zero — i.e. at
+    ``var_power == 1``, the additive case. ``|f| ** 0`` is identically 1, so this
+    changes no value anywhere, but its derivative ``0 * |f|**-1 * sign(f)`` is
+    **NaN at f == 0**, and that NaN is silent: it enters the RTRL sensitivity at
+    the first step and only surfaces later, as a NaN discount at the first
+    post-warmup step, after which the whole series is NaN. Screening the RESULT
+    with ``jnp.where`` would not help — a NaN propagates through the untaken
+    branch of a gradient — so the fix is to remove ``f`` from the expression
+    entirely, which makes the derivative 0 instead.
+
+    Reached by giving a component a prior mean of exactly 0 while a regression
+    tail's design is still zero-filled, so ``f = m0 @ F`` is exactly 0 (a drift
+    constant under a random-walk AR prior does this). Note the derivative is
+    still genuinely infinite at ``f == 0`` for an exponent in ``(0, 1)``
+    (``var_power`` strictly between 0.5 and 1); that is the real limit of the
+    parameterisation rather than an artefact, and flooring the base would change
+    values, so it is left alone.
     """
-    return jnp.maximum(jnp.abs(f) ** (2 * (1 - var_power)), var_floor)
+    exponent = 2 * (1 - var_power)
+    base = jnp.where(exponent == 0, 1.0, jnp.abs(f))
+    return jnp.maximum(base ** exponent, var_floor)
 
 
 def F_fn(F, a, mc, nmc):
@@ -2873,7 +2895,8 @@ def _regressor_var_prop(a_tail, r_tail, v_tail):
 
 
 def iterated_obs_forecast(
-    aH, RH, s0, variance_disc, var_power, mc, F_struct, n_reg, seed_lags, is_reg=True
+    aH, RH, s0, variance_disc, var_power, mc, F_struct, n_reg, seed_lags, is_reg=True,
+    lag_idx=None,
 ):
     """Iterated-expectations observation forecast for a state-dependent F.
 
@@ -2912,6 +2935,13 @@ def iterated_obs_forecast(
         TVAR models (sharing ``n_reg`` slots that are really trend/seasonal
         state) reduces to the standard forecast. ``True`` (default) runs the
         full AR iteration.
+    lag_idx : tuple of int, optional
+        A SPARSE AR tail (``AR(lags=...)``): the 0-based lag of each of the
+        ``n_reg`` coefficients, ascending (lag ``L`` -> ``L - 1``). ``seed_lags``
+        is then the whole history ``(max(lag_idx) + 1,)`` most-recent-first, the
+        buffer shifts over that depth, and only the ``lag_idx`` entries feed
+        ``F`` and the variance propagation. ``None`` (default): lags
+        ``1..n_reg``, unchanged.
 
     Returns
     -------
@@ -2945,23 +2975,36 @@ def iterated_obs_forecast(
     # the TVAR rows, before the forecast — see _flip_ar_np and its use in
     # ffs_core._run_cv_batch. aH already carries the stationarised coefficients.
 
+    if lag_idx is None:
+        depth = n_reg
+        take = lambda buf: buf                                  # noqa: E731
+    else:
+        sel = jnp.asarray(lag_idx)
+        depth = int(lag_idx[-1]) + 1
+        take = lambda buf: buf[sel]                             # noqa: E731
+
     def step(carry, xs):
-        buf_f, buf_q = carry           # (n_reg,) each, most-recent-first
+        buf_f, buf_q = carry           # (depth,) each, most-recent-first
         a_j, R_j = xs                  # (k,), (k, k)
         if n_reg > 0:
             # is_reg gates the tail-fill: structural models (is_reg False) keep
             # F_struct so the shared tail slots stay trend/seasonal state.
-            F_j = jnp.where(is_reg, F_struct.at[reg0:].set(buf_f), F_struct)
+            F_j = jnp.where(is_reg, F_struct.at[reg0:].set(take(buf_f)), F_struct)
         else:
             F_j = F_struct
         f_j, gradF = F_val_n_grad(F_j, a_j, mc, 1 - mc)
         var_scale = var_scale_fn(f_j, var_power)
         s_j = s0 * var_scale
-        quad = gradF @ R_j @ gradF
+        # Clamped at zero, as in dlm_uv_fcast_H: a quadratic form in a covariance
+        # is non-negative, but rounding on an ill-conditioned R_j can push it
+        # below zero, and the negative q then went NaN in the Vincent SD combine
+        # and silently cost the component its DMA weight (M5 diff-AR, 45 origins).
+        # NaN/inf pass through jnp.maximum, so genuine divergence still shows.
+        quad = jnp.maximum(gradF @ R_j @ gradF, 0.0)
         if n_reg > 0:
             phi = a_j[reg0:]
             r_ar = jnp.diagonal(R_j)[reg0:]
-            prop = jnp.where(is_reg, _regressor_var_prop(phi, r_ar, buf_q), 0.0)
+            prop = jnp.where(is_reg, _regressor_var_prop(phi, r_ar, take(buf_q)), 0.0)
             new_f = jnp.concatenate([f_j[jnp.newaxis], buf_f[:-1]])
             new_q = jnp.concatenate([(s_j + quad + prop)[jnp.newaxis], buf_q[:-1]])
         else:
@@ -2971,8 +3014,8 @@ def iterated_obs_forecast(
         return (new_f, new_q), (f_j, q_j)
 
     init = (
-        jnp.asarray(seed_lags).reshape(n_reg),
-        jnp.zeros(n_reg),
+        jnp.asarray(seed_lags).reshape(depth),
+        jnp.zeros(depth),
     )
     _, (f_h, q_h) = scan(step, init, (aH, RH))
     return f_h, q_h
@@ -3327,6 +3370,108 @@ def LogScore(forecast, obs):
 
 def IdentityAggregator(scores, h=1):
     return scores @ jnp.ones((h, 1))
+
+
+class MVForecastBundle(NamedTuple):
+    """Predictive output for a CROSS-SERIES joint score.
+
+    The multivariate sibling of :class:`ForecastBundle`. Where that one carries
+    an independent variance per series, this carries a full covariance per
+    member, so the observation *vector* can be scored jointly by
+    :func:`MVLogScore`.
+
+    Under the Quintana/West collapse the one-step predictive of the ``q``-vector
+    is ``N(f_m, Q_m Sigma_m)`` with ``Q_m`` a **scalar** -- that is exactly what
+    the Kronecker structure buys, and it is why the joint score costs one
+    triangular solve per member rather than a ``q x q`` solve per series.
+
+    Attributes
+    ----------
+    loc : jnp.ndarray          ``(n_models, q)``  predictive mean per member
+    scale : jnp.ndarray        ``(n_models,)``    the scalar ``Q_m``
+    chol_sigma : jnp.ndarray   ``(n_models, q, q)``
+        LOWER Cholesky factor of each member's ``Sigma_m``.
+
+    Notes
+    -----
+    ``Sigma`` is **per member**, not shared. Each member estimates it from its
+    own one-step errors, so a fast-discount member tracks harder, leaves
+    smaller residuals and learns a tighter ``Sigma_m``. A caller that genuinely
+    wants one shared covariance broadcasts the same factor across the member
+    axis, so that is a special case of this shape rather than a separate mode.
+
+    The **factor** is passed rather than ``Sigma`` itself so the factorisation
+    stays out of the per-step path: the discount-Wishart update is a scaled
+    rank-1 update, so a caller may maintain the Cholesky incrementally in
+    ``O(q^2)`` instead of refactorising at ``O(q^3)`` every step.
+    """
+
+    loc: jnp.ndarray
+    scale: jnp.ndarray
+    chol_sigma: jnp.ndarray
+
+
+def MVLogScore(forecast, obs):
+    """Joint Gaussian log score across series, one value per member.
+
+    ``forecast`` is an :class:`MVForecastBundle`; ``obs`` is ``(q,)``. Returns
+    ``(n_models, 1, 1)`` -- the coupled block presents as a SINGLE pseudo-series
+    so the existing two-level :func:`PowerLawUpdate` consumes it unchanged.
+    Positively oriented, as :func:`LogScore` is: higher is better.
+
+        log p_m = -0.5 [ q log 2pi + q log Q_m + log|Sigma_m|
+                         + e' Sigma_m^-1 e / Q_m ]
+
+    Two properties of the returned value that callers must know.
+
+    **It is SHIFTED.** The maximum over members is subtracted, so the best
+    member scores exactly 0 and only DIFFERENCES between members are
+    meaningful. This is not cosmetic: ``allocator_step`` exponentiates the score
+    immediately, and a joint density over ``q`` series is ~``q`` times larger in
+    magnitude than a per-series one -- at ``q = 300`` an unshifted score is
+    around -600 and ``exp`` of that is a hard zero for every member, leaving the
+    weights undefined. The shift is exactly weight-preserving because every use
+    of the likelihoods inside ``PowerLawUpdate`` is a ratio
+    (``pSgM = liks/denom``, ``pM = tmp/tmp.sum()``), so scaling all members by a
+    constant cancels.
+
+    **``log|Sigma_m|`` is kept, and is load-bearing.** It is the term that
+    charges a member for having shrunk its own covariance by over-tracking.
+    With a shared ``Sigma`` it would cancel in the normalised weights and could
+    be dropped for speed; with a per-member ``Sigma`` dropping it would
+    systematically reward over-confident members.
+
+    At a diagonal ``Sigma_m`` this reduces exactly to the sum over series of
+    :func:`LogScore` at variance ``Q_m s_m,i``, which is the test that pins it.
+    """
+    loc, scale, chol = forecast.loc, forecast.scale, forecast.chol_sigma
+    nm, q = loc.shape
+    if obs.shape != (q,):
+        raise ValueError(
+            f"obs must be ({q},) to match the predictive mean; got {obs.shape}")
+    if chol.shape != (nm, q, q):
+        raise ValueError(
+            f"chol_sigma must be ({nm}, {q}, {q}); got {chol.shape}")
+
+    diag = jnp.diagonal(chol, axis1=1, axis2=2)              # (nm, q)
+    # Eager guard only: under jit the diagonal is a tracer and the caller owns
+    # this. A non-positive diagonal means the factor is not the Cholesky of a
+    # positive-definite matrix, and log|Sigma| would be -inf or NaN -- the
+    # member would then silently win or lose everything.
+    if not isinstance(diag, jax.core.Tracer) and bool(jnp.any(diag <= 0)):
+        raise ValueError(
+            "chol_sigma must have a strictly positive diagonal (it is a "
+            "Cholesky factor of a positive-definite Sigma); got a minimum of "
+            f"{float(jnp.min(diag)):.3e}")
+
+    e = obs[jnp.newaxis, :] - loc                            # (nm, q)
+    # z = L^-1 e, so z'z = e' Sigma^-1 e -- one triangular solve per member.
+    z = jax.vmap(lambda L, r: solve_triangular(L, r, lower=True))(chol, e)
+    maha = jnp.sum(z * z, axis=1) / scale                    # (nm,)
+    logdet = 2.0 * jnp.sum(jnp.log(diag), axis=1)            # (nm,)
+    ll = -0.5 * (q * jnp.log(2.0 * jnp.pi) + q * jnp.log(scale) + logdet + maha)
+
+    return (ll - jnp.max(ll)).reshape(nm, 1, 1)
 
 
 def PowerLawUpdate(dma_pdr, dma_mdr, c, scores, pset_prior, mset_prior, mi):

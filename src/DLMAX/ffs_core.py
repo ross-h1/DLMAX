@@ -2122,13 +2122,15 @@ def _run_update_batch(state, new_array, last_ds_per_sid_new, warmup_steps: int =
     )
 
 
-def _run_predict_batch(state, h, sd_method="quantile", exog_future=None):
+def _run_predict_batch(state, h, sd_method="quantile", exog_future=None,
+                       exog_future_var=None):
     """h-step forecast from the current ``_BatchState``.
 
     ``exog_future`` (shape ``(h, n_series, n_regressors)``, series in
     ``state.srs_ids`` order) supplies the known future regressor values over the
     horizon when the universe carries an exogenous tail; required in that case,
-    ignored otherwise.
+    ignored otherwise. ``exog_future_var``, the same shape, is those values' own
+    forecast variance for a STOCHASTIC regressor; ``None`` treats them as known.
     """
     multi = state.multi
     dma = state.dma
@@ -2142,7 +2144,8 @@ def _run_predict_batch(state, h, sd_method="quantile", exog_future=None):
                 "_run_predict_batch (known future regressor design over the "
                 "horizon)."
             )
-        f_h, q_h = multi.forecast_exog(h=h, future_mean=exog_future)
+        f_h, q_h = multi.forecast_exog(h=h, future_mean=exog_future,
+                                       future_var=exog_future_var)
     elif getattr(multi, "n_regressors", 0) > 0:
         # AR/TVAR universe: iterated-expectations forecast, with the AR lags
         # seeded from the trailing observations (most-recent-first per series).
@@ -2216,14 +2219,16 @@ def _update_batch_file(batch_path, new_arr, new_last_ds, exog_array,
             for sid, a in zip(state.srs_ids, active_arr) if a}
 
 
-def _predict_batch_file(batch_path, h, sd_method, exog_future, dma_pdr, dma_mdr):
+def _predict_batch_file(batch_path, h, sd_method, exog_future, dma_pdr, dma_mdr,
+                        exog_future_var=None):
     """Load batch state from ``batch_path`` and forecast ``h`` steps. Returns
     ``(pred, srs_ids, active, mdl_keys, model_indicator)`` — everything the head
     needs to assemble the combined or per-model output without having loaded the
     state itself."""
     state, active_arr = _load_batch_state(batch_path)
     _attach_dma_step_fn(state.dma, dma_pdr, dma_mdr)
-    pred = _run_predict_batch(state, h, sd_method, exog_future=exog_future)
+    pred = _run_predict_batch(state, h, sd_method, exog_future=exog_future,
+                              exog_future_var=exog_future_var)
     return (pred, state.srs_ids, np.asarray(active_arr),
             list(state.multi.mdl_keys), state.model_indicator)
 
@@ -2345,7 +2350,8 @@ def _grid_update_batch_file(batch_path, new_arr, new_last_ds_arr, is_int, cfg,
     return None
 
 
-def _grid_predict_batch_file(batch_path, h, cfg, exog_future=None):
+def _grid_predict_batch_file(batch_path, h, cfg, exog_future=None,
+                             exog_future_var=None):
     """Load a grid block and forecast ``h``. Returns ``(loc, sd, srs_ids, active,
     last_ds)`` for the head to assemble.
 
@@ -2360,7 +2366,9 @@ def _grid_predict_batch_file(batch_path, h, cfg, exog_future=None):
     block.load(batch_path)
     xh = (None if exog_future is None
           else np.swapaxes(np.asarray(exog_future, dtype=float), 0, 1))
-    loc, sd, _comp = block.forecast(h, exog_future=xh)
+    xv = (None if exog_future_var is None
+          else np.swapaxes(np.asarray(exog_future_var, dtype=float), 0, 1))
+    loc, sd, _comp = block.forecast(h, exog_future=xh, exog_future_var=xv)
     return (np.asarray(loc), np.asarray(sd), srs_ids, np.asarray(active_arr), last_ds)
 
 
@@ -2443,6 +2451,18 @@ def _grid_blocks_from_cfg(cfg, init_data=None):
         # Appended last: a spec persisted before this existed is 12 long and
         # rebuilds with None, i.e. byte-identically to how it ran.
         seasonal_prior = spec[12] if len(spec) > 12 else None
+        period = None if period is not None and int(period) == -1 else period
+        if len(spec) > 13 and spec[13] == "diff_ar":
+            b = GridBlock.build_diff_ar(list(spec[14]), warmup=warmup,
+                                        var_powers=var_powers, offset=offset,
+                                        pdr=pdr, mdr=mdr,
+                                        additive_logscore=additive_logscore,
+                                        disc_prior=disc_prior, learn_dma=learn_dma,
+                                        dma_prior=dma_prior,
+                                        seasonal_prior=seasonal_prior)
+            b.capacity = capacity
+            blocks.append(b)
+            continue
         b = GridBlock.build(period=period, warmup=warmup, var_powers=var_powers,
                             offset=offset, pdr=pdr, mdr=mdr,
                             seasonal_mult=seasonal_mult,
@@ -2594,9 +2614,10 @@ def _multiblock_fit_batch_file(batch_path, arr, srs_ids, last_ds_arr, is_int, cf
     return None
 
 
-def _multiblock_predict_batch_file(batch_path, h, cfg, exog_future=None):
+def _multiblock_predict_batch_file(batch_path, h, cfg, exog_future=None,
+                                   exog_future_var=None):
     """Load a multi-block batch and union-combine its h-step forecast."""
-    if exog_future is not None:
+    if exog_future is not None or exog_future_var is not None:
         raise ValueError(
             "exogenous regressors are not wired on the grid MULTI-block path "
             "(see AutoFFSUniverse._check_exog_supported). The parameter exists "
@@ -3360,7 +3381,7 @@ class StaticFFS:
 
     Persistent state (recommended for sequential / streaming use):
 
-    >>> model = AutoFFS(season_length=12).fit(df_history)
+    >>> model = StaticFFS(season_length=12).fit(df_history)
     >>> fc1 = model.predict(h=12, level=[80, 95])
     >>> # later, when new data arrives:
     >>> model.update(df_new_observations)
@@ -4813,6 +4834,7 @@ class StaticFFSUniverse:
         universe_builder=None,
         exog_provider=None,
         pad_batches: bool = True,
+        exog_var_provider=None,
     ):
         if sd_method not in ("quantile", "moment"):
             raise ValueError("sd_method must be 'quantile' or 'moment'.")
@@ -4867,6 +4889,18 @@ class StaticFFSUniverse:
         # ``open()``. None -> structural / AR universe (no exog). Only meaningful
         # when the universe_builder emits an exogenous regression tail.
         self.exog_provider = exog_provider
+        # Optional companion, used at FORECAST time only: the same
+        # ``(srs_ids, ds) -> (T, n_series, n_regressors)`` signature, returning
+        # each future regressor value's own forecast VARIANCE, for a STOCHASTIC
+        # regressor (one that is itself a forecast -- a weather forecast, say,
+        # rather than a calendar indicator). None treats the future design as
+        # known, which is what every universe did before this existed. Not
+        # persisted, for the same reason as exog_provider; re-supply to open().
+        if exog_var_provider is not None and exog_provider is None:
+            raise ValueError(
+                "exog_var_provider gives the variance of the future regressors "
+                "exog_provider supplies, so it needs an exog_provider.")
+        self.exog_var_provider = exog_var_provider
         self.alias = alias
         self.dask_client = dask_client
         self._fit_h_template = 18
@@ -4903,7 +4937,7 @@ class StaticFFSUniverse:
 
     @classmethod
     def open(cls, path: str, dask_client=None, universe_builder=None,
-             exog_provider=None) -> "StaticFFSUniverse":
+             exog_provider=None, exog_var_provider=None) -> "StaticFFSUniverse":
         """Open an existing universe.
 
         ``universe_builder`` must be re-supplied if the universe was built with
@@ -4914,6 +4948,8 @@ class StaticFFSUniverse:
         ``exog_provider`` must likewise be re-supplied for an exogenous-regressor
         universe (e.g. SNAP); it is the ``(srs_ids, ds) -> (T, n_series, n_reg)``
         callable that supplies the regressor design at update / forecast time.
+        ``exog_var_provider``, if the universe forecasts with stochastic
+        regressors, is re-supplied in the same way.
         """
         if not os.path.isdir(path):
             raise FileNotFoundError(f"No universe directory at {path}.")
@@ -4988,6 +5024,7 @@ class StaticFFSUniverse:
             universe_builder=universe_builder,
             exog_provider=exog_provider,
             pad_batches=pad_batches,
+            exog_var_provider=exog_var_provider,
         )
         # Re-supply check: a custom-built universe needs its builder back.
         if ub_name:
@@ -5227,7 +5264,24 @@ class StaticFFSUniverse:
         may be past dates (fit / update) or future horizon dates (forecast); the
         provider is agnostic to which, mapping (series, date) -> regressor value.
         """
-        if self.exog_provider is None:
+        return self._materialise_provider(self.exog_provider, "exog_provider",
+                                          srs_ids, ds)
+
+    def _materialise_exog_var(self, srs_ids, ds):
+        """The future design's VARIANCE from ``self.exog_var_provider``, laid out
+        exactly as :meth:`_materialise_exog`. ``None`` when no variance provider
+        is set, i.e. the future regressors are known."""
+        out = self._materialise_provider(
+            self.exog_var_provider, "exog_var_provider", srs_ids, ds)
+        if out is not None and not np.all(np.isfinite(out) & (out >= 0)):
+            raise ValueError("exog_var_provider returned a negative or "
+                             "non-finite variance.")
+        return out
+
+    def _materialise_provider(self, provider, name, srs_ids, ds):
+        """Call a ``(srs_ids, ds) -> (T, n_series, n_reg)`` provider for the real
+        series in ``srs_ids`` and zero-fill the capacity-padding columns."""
+        if provider is None:
             return None
         srs_ids = list(srs_ids)
         ds = np.asarray(ds)
@@ -5239,11 +5293,11 @@ class StaticFFSUniverse:
             [not str(u).startswith(_PAD_PREFIX) for u in srs_ids], dtype=bool
         )
         real_ids = [u for u, m in zip(srs_ids, real_mask) if m]
-        arr_real = np.asarray(self.exog_provider(real_ids, ds), dtype=np.float64)
+        arr_real = np.asarray(provider(real_ids, ds), dtype=np.float64)
         if (arr_real.ndim != 3 or arr_real.shape[0] != len(ds)
                 or arr_real.shape[1] != len(real_ids)):
             raise ValueError(
-                f"exog_provider returned shape {arr_real.shape}; expected "
+                f"{name} returned shape {arr_real.shape}; expected "
                 f"(T={len(ds)}, n_series={len(real_ids)}, n_reg)."
             )
         if real_mask.all():
@@ -5534,15 +5588,16 @@ class StaticFFSUniverse:
         args_list = []
         for bid in batch_ids:
             srs_ids_b, active_arr, last_ds_b = _load_batch_meta(self._batch_path(bid))
-            exog_future = None
+            exog_future = exog_future_var = None
             if self.exog_provider is not None:
                 act_sid = next(s for s, a in zip(srs_ids_b, active_arr) if a)
                 future_ds = self._future_ds(last_ds_b[act_sid], h)
                 exog_future = self._materialise_exog(srs_ids_b, future_ds)
+                exog_future_var = self._materialise_exog_var(srs_ids_b, future_ds)
             metas.append((srs_ids_b, active_arr, last_ds_b))
             args_list.append(
                 (self._batch_path(bid), h, self.sd_method, exog_future,
-                 self.dma_pdr, self.dma_mdr)
+                 self.dma_pdr, self.dma_mdr, exog_future_var)
             )
         # results[i] = (pred, srs_ids, active, mdl_keys, model_indicator)
         results = stub._dispatch(_predict_batch_file, args_list)
@@ -6531,12 +6586,16 @@ class AutoFFS(StaticFFS):
 
         AutoFFS(season_length=12, warmup=12).cross_validation(df, h=18, n_windows=1)
 
-    runs the wing spec with nothing else configured: a single
+    runs the default with nothing else configured: the wing
     :class:`~DLMAX.ffs.grid_block.GridBlock` (the online adaptive-discount grid)
-    combined by the union DMA, with ``disc_prior=WING_DISC_PRIOR``,
-    ``seasonal_prior=WING_SEASONAL_PRIOR`` and ``learn_dma=WING_LEARN_DMA``.
-    Those constants (see ``DLMAX.ffs.discount_grid``) are what the M4 and M5
-    exhibits were produced under, so the two-argument call reproduces them.
+    plus one random-walk (differenced-AR) block per lag in
+    ``[1, season_length]``, combined by the union DMA, with
+    ``disc_prior=WING_DISC_PRIOR``, ``seasonal_prior=WING_SEASONAL_PRIOR`` and
+    ``learn_dma=WING_LEARN_DMA`` (see ``DLMAX.ffs.discount_grid``).
+
+    The random-walk blocks joined the default in 0.4.0. The published M4 and M5
+    exhibits were produced by the wing alone, so reproduce them with
+    ``diff_ar=False``, which restores the single-block wing bit for bit.
 
     ``blocks=[...]`` is the escape hatch for any model set that is *not* the
     default wing — construct the blocks yourself and feed a list::
@@ -6568,8 +6627,9 @@ class AutoFFS(StaticFFS):
 
     def __init__(self, season_length=None, *args, blocks=None, warmup=None,
                  learn_dma=None, dma_prior=None, var_powers=None, n_comps=None,
-                 grid_period=None, grid_warmup=None, use_grid=None, **kwargs):
-        from .ffs.discount_grid import WING_LEARN_DMA
+                 grid_period=None, grid_warmup=None, use_grid=None,
+                 diff_ar=None, diff_ar_lags=None, **kwargs):
+        from .ffs.discount_grid import WING_LEARN_DMA, WING_DIFF_AR
         if use_grid is not None:
             raise TypeError(
                 "use_grid was removed: the default IS the wing grid. For the "
@@ -6580,6 +6640,18 @@ class AutoFFS(StaticFFS):
         # Whether we are running the DEFAULT wing (no caller-supplied blocks).
         # Recorded now because ``_resolve_blocks`` populates ``_blocks`` later.
         self._wing_default = self._blocks is None
+        # The differenced-AR blocks (DLMAX.ffs.diff_ar, one per lag) are part of
+        # the default wing: [wing, diff-AR L1, diff-AR Lm] under the union DMA.
+        # diff_ar=False is the single-block wing, byte-identical to before they
+        # existed. A caller's ``blocks`` list is used as given -- add
+        # diff_ar_blocks(...) to it.
+        if diff_ar and not self._wing_default:
+            raise ValueError("diff_ar=True only applies to the default wing; with "
+                             "blocks=, add DLMAX.ffs.diff_ar.diff_ar_blocks(...) "
+                             "to the list.")
+        self.diff_ar = (WING_DIFF_AR if diff_ar is None else bool(diff_ar)) \
+            if self._wing_default else False
+        self.diff_ar_lags = list(diff_ar_lags) if diff_ar_lags is not None else None
         if self._blocks is not None and season_length is None:
             season_length = _season_length_from_blocks(self._blocks)
         super().__init__(season_length, *args, **kwargs)
@@ -6680,8 +6752,24 @@ class AutoFFS(StaticFFS):
         """The block list to drive: the caller's ``blocks``, else the default
         wing block (built once and cached)."""
         if self._blocks is None:
-            self._blocks = [self._default_wing_block(warmup_hint)]
+            wing = self._default_wing_block(warmup_hint)
+            self._blocks = [wing] + (self._default_diff_blocks(wing)
+                                     if self.diff_ar else [])
         return self._blocks
+
+    def _default_diff_blocks(self, wing, learn_dma: bool = False):
+        """The differenced-AR blocks that go with the default ``wing`` block,
+        one per lag: lag 1 plus the wing's period (or ``diff_ar_lags``), the
+        wing's error laws, warmup, DMA rates and discount priors."""
+        from .ffs.diff_ar import default_lags, diff_ar_blocks
+        from .ffs.discount_grid import WING_DISC_PRIOR, WING_SEASONAL_PRIOR
+        lags = (self.diff_ar_lags if self.diff_ar_lags is not None
+                else default_lags(wing.period))
+        return diff_ar_blocks(
+            lags, warmup=int(wing.warmup), var_powers=self.var_powers,
+            pdr=self.dma_pdr, mdr=self.dma_mdr, disc_prior=WING_DISC_PRIOR,
+            seasonal_prior=WING_SEASONAL_PRIOR, learn_dma=learn_dma,
+            dma_prior=self.dma_prior if learn_dma else None)
 
     def _cv_trajectories(self, args_list):
         """Route CV trajectory production through the blocks via their uniform
@@ -6764,6 +6852,11 @@ class AutoFFS(StaticFFS):
                     disc_prior=WING_DISC_PRIOR,
                     seasonal_prior=WING_SEASONAL_PRIOR,
                     learn_dma=self.learn_dma, dma_prior=self.dma_prior)]
+                if self.diff_ar:
+                    # several blocks -> the union combines (and learns the rate),
+                    # as AutoFFSUniverse's default does
+                    self._fwd_blocks += self._default_diff_blocks(
+                        self._fwd_blocks[0], learn_dma=self.learn_dma)
         return self._fwd_blocks
 
     def fit(self, df, freq=None):
@@ -7084,21 +7177,20 @@ class AutoFFS(StaticFFS):
                 rows.append(r)
         return pd.DataFrame(rows)
 
-    def predict(self, h, level=None):
-        """Deprecated alias of :meth:`forecast`.
+    @property
+    def predict(self):
+        """Removed in 0.4.0; use :meth:`forecast`.
 
-        .. deprecated:: 0.2.0
-           ``forecast(h)`` is the one route to "project what is held" across the
-           whole library. ``predict`` remains as an alias for the
-           scikit-learn/statsforecast idiom and will be removed in 0.3.0.
+        Deprecated since 0.2.0. Deleting the method outright would not have
+        removed it: :class:`StaticFFS` defines a ``predict`` of its own, which
+        reads the legacy ``_batches`` this class never fills. So the name is
+        blocked here. ``AttributeError``, so ``hasattr(model, "predict")`` is
+        False.
         """
-        import warnings
-        warnings.warn(
-            "AutoFFS.predict(h) is deprecated since 0.2.0 and will be removed "
-            "in 0.3.0; use forecast(h), which means the same thing here as on "
-            "uv_dlm, multi_model_dlm, the blocks and AutoFFSUniverse.",
-            DeprecationWarning, stacklevel=2)
-        return self.forecast(h, level=level)
+        raise AttributeError(
+            "AutoFFS.predict was removed in 0.4.0 (deprecated since 0.2.0); "
+            "use forecast(h), which takes the same arguments and returns the "
+            "same frame.")
 
     def _cv_combine(self, batch_item, arr, level):
         """Combine a batch's block trajectories with the single union DMA.
@@ -7124,13 +7216,15 @@ class AutoFFSUniverse(StaticFFSUniverse):
 
         AutoFFSUniverse.create(path, season_length=7, warmup=14)
 
-    runs the wing spec: each batch is ONE adaptive-discount
-    ``GridBlock``, streamed via the block's production face
-    (``scan_filter``/``fwd_filter``/``forecast``) and persisted via the block's
-    ``save``/``load`` + a compatible ``/metadata`` group. ``grid_disc_prior``,
+    runs the wing plus the random-walk (differenced-AR) blocks: each batch is
+    a list of ``GridBlock``s under the union DMA, streamed via the blocks'
+    production face (``scan_filter``/``fwd_filter``/``forecast``) and persisted
+    via their ``save``/``load`` + a compatible ``/metadata`` group.
+    ``diff_ar=False`` gives the wing alone, one ``GridBlock`` per batch. ``grid_disc_prior``,
     ``grid_seasonal_prior`` and ``grid_learn_dma`` default to the WING_* spec
-    (see ``DLMAX.ffs.discount_grid``), so this reproduces the published M5 run
-    given its ``grid_var_powers=[1.0, 0.25]``.
+    (see ``DLMAX.ffs.discount_grid``). The published M5 run predates the
+    random-walk blocks: reproduce it with ``diff_ar=False`` and its
+    ``grid_var_powers=[1.0, 0.25]``.
 
     ``grid_period`` defaults to ``season_length``. Pass ``grid_period=None``
     **explicitly** to opt out of the grid entirely and get the legacy
@@ -7147,9 +7241,10 @@ class AutoFFSUniverse(StaticFFSUniverse):
                  grid_learn_dma=_UNSET, grid_dma_prior=None,
                  grid_seasonal_prior=_UNSET,
                  grid_blocks=None, union_pdr=None, union_mdr=None,
-                 union_learn_dma: bool = False, union_dma_prior=None, **kwargs):
+                 union_learn_dma: bool = False, union_dma_prior=None,
+                 diff_ar=_UNSET, diff_ar_lags=None, **kwargs):
         from .ffs.discount_grid import (
-            WING_DISC_PRIOR, WING_SEASONAL_PRIOR, WING_LEARN_DMA)
+            WING_DISC_PRIOR, WING_SEASONAL_PRIOR, WING_LEARN_DMA, WING_DIFF_AR)
         # ``warmup`` is the name shared with AutoFFS; it seeds the
         # legacy ``warmup_steps`` (prior policy) and the grid's own warmup.
         if warmup is not None:
@@ -7204,6 +7299,47 @@ class AutoFFSUniverse(StaticFFSUniverse):
         # (Universe(blocks=[...])). ``grid_blocks`` is a list of dicts
         # {period, var_powers, warmup, offset, pdr, mdr}; the single-block
         # ``grid_period`` path is untouched (byte-identical).
+        # The differenced-AR block (DLMAX.ffs.diff_ar) is part of the wing: a
+        # single-block grid universe gets it as a SECOND block under the union
+        # DMA, with the wing's own knobs, so the default runs [wing, diff-AR].
+        # ``diff_ar=False`` is the single-block wing, byte-identical to before.
+        # With ``grid_blocks`` it is opt-in (``diff_ar=True`` appends it); a
+        # ``block_builder`` builds its own list, so it cannot be combined.
+        # (grid mode is on for the wing default even at period None -- yearly)
+        _single_grid = ((_wing_default or grid_period is not None)
+                        and grid_blocks is None and block_builder is None)
+        if diff_ar is _UNSET:
+            diff_ar = WING_DIFF_AR if _single_grid else False
+        if diff_ar and block_builder is not None:
+            raise ValueError("diff_ar=True cannot be combined with block_builder: "
+                             "the builder returns the whole block list. Add "
+                             "DLMAX.ffs.diff_ar.diff_ar_blocks(...) to it instead.")
+        self.diff_ar = bool(diff_ar)
+        if self.diff_ar:
+            from .ffs.diff_ar import default_lags
+            lags = (list(diff_ar_lags) if diff_ar_lags is not None
+                    else default_lags(grid_period))
+            diff_spec = {"kind": "diff_ar", "lags": lags,
+                         "var_powers": self.grid_var_powers,
+                         "additive_logscore": self.grid_additive_logscore,
+                         "disc_prior": self.grid_disc_prior,
+                         "learn_dma": self.grid_learn_dma,
+                         "dma_prior": self.grid_dma_prior}
+            if _single_grid:
+                grid_blocks = [{"period": grid_period,
+                                "var_powers": self.grid_var_powers,
+                                "additive_logscore": self.grid_additive_logscore,
+                                "disc_prior": self.grid_disc_prior,
+                                "decouple_trend": self.grid_decouple_trend,
+                                "learn_dma": self.grid_learn_dma,
+                                "dma_prior": self.grid_dma_prior}, diff_spec]
+                # the union now does the combining the single block's own
+                # (SGDDMA) family DMA did, so it inherits that rule
+                union_learn_dma = self.grid_learn_dma
+                if union_dma_prior is None:
+                    union_dma_prior = self.grid_dma_prior
+            else:
+                grid_blocks = list(grid_blocks) + [diff_spec]
         self._block_specs = self._norm_block_specs(grid_blocks)
         self._multiblock = (self._block_specs is not None
                             and len(self._block_specs) >= 2)
@@ -7274,8 +7410,10 @@ class AutoFFSUniverse(StaticFFSUniverse):
                     "exog_provider is not yet supported on the grid MULTI-block "
                     "path: which block carries the tail, and how one design "
                     "matrix aligns across blocks of different structure, is "
-                    "unresolved. Use a single-block grid universe, or "
-                    "grid_period=None for the legacy multi-model path."
+                    "unresolved. Use a single-block grid universe "
+                    "(diff_ar=False, if this is the default [wing, diff-AR] "
+                    "universe), or grid_period=None for the legacy "
+                    "multi-model path."
                 )
             # No tail check here: ``_grid_block`` is single-block by construction
             # and would raise on a multi-block builder, and a multi-block tail is
@@ -7333,19 +7471,30 @@ class AutoFFSUniverse(StaticFFSUniverse):
         specs = []
         for b in grid_blocks:
             vp = b.get("var_powers", None)
-            specs.append((int(b["period"]),
-                          list(vp) if vp is not None else None,
-                          int(b.get("warmup", self.grid_warmup)),
-                          float(b.get("offset", self.grid_offset)),
-                          float(b.get("pdr", self.dma_pdr)),
-                          float(b.get("mdr", self.dma_mdr)),
-                          bool(b.get("seasonal_mult", False)),
-                          bool(b.get("additive_logscore", False)),
-                          b.get("disc_prior", None),
-                          bool(b.get("decouple_trend", False)),
-                          bool(b.get("learn_dma", False)),
-                          b.get("dma_prior", None),
-                          b.get("seasonal_prior", self.grid_seasonal_prior)))
+            kind = b.get("kind", "grid")
+            if kind not in ("grid", "diff_ar"):
+                raise ValueError(f"grid_blocks: unknown block kind {kind!r}")
+            # -1 encodes "no period" (a non-seasonal wing, or the diff-AR block),
+            # as grid_period does in config.h5
+            period = -1 if kind == "diff_ar" or b.get("period") is None else int(b["period"])
+            # a diff-AR entry is one BLOCK PER LAG (a block shares one lag
+            # design), so {"kind": "diff_ar", "lags": [1, 7]} becomes two specs
+            tails = ([()] if kind == "grid"
+                     else [("diff_ar", (L,)) for L in sorted({int(x) for x in b["lags"]})])
+            for tail in tails:
+                specs.append((period,
+                              list(vp) if vp is not None else None,
+                              int(b.get("warmup", self.grid_warmup)),
+                              float(b.get("offset", self.grid_offset)),
+                              float(b.get("pdr", self.dma_pdr)),
+                              float(b.get("mdr", self.dma_mdr)),
+                              bool(b.get("seasonal_mult", False)),
+                              bool(b.get("additive_logscore", False)),
+                              b.get("disc_prior", None),
+                              bool(b.get("decouple_trend", False)),
+                              bool(b.get("learn_dma", False)),
+                              b.get("dma_prior", None),
+                              b.get("seasonal_prior", self.grid_seasonal_prior)) + tail)
         return specs
 
     def _prepare_input(self, df, freq):
@@ -7447,10 +7596,11 @@ class AutoFFSUniverse(StaticFFSUniverse):
 
     @classmethod
     def open(cls, path, dask_client=None, universe_builder=None,
-             exog_provider=None, block_builder=None):
+             exog_provider=None, block_builder=None, exog_var_provider=None):
         uni = super().open(path, dask_client=dask_client,
                            universe_builder=universe_builder,
-                           exog_provider=exog_provider)
+                           exog_provider=exog_provider,
+                           exog_var_provider=exog_var_provider)
         with h5py.File(uni._config_path(), "r") as f:
             cfg = f["config"]
             bb_name = cfg["block_builder_name"][()] if "block_builder_name" in cfg else ""
@@ -7497,10 +7647,19 @@ class AutoFFSUniverse(StaticFFSUniverse):
                     _sp = np.asarray(cfg["grid_seasonal_prior"][()])
                     uni.grid_seasonal_prior = (float(_sp[0]) if len(_sp) > 0
                                                else None)
+                # Authoritative either way: the constructor now defaults to the
+                # two-block [wing, diff-AR] universe, so a universe persisted as
+                # single-block must be switched back to it, not left multi-block.
+                if not ("multiblock" in cfg and int(cfg["multiblock"][()])):
+                    uni._block_specs = None
+                    uni._multiblock = False
+                    uni.diff_ar = False
                 if "multiblock" in cfg and int(cfg["multiblock"][()]):
                     import pickle
                     uni._block_specs = pickle.loads(cfg.attrs["block_specs"].tobytes())
                     uni._multiblock = True
+                    uni.diff_ar = any(len(sp) > 13 and sp[13] == "diff_ar"
+                                      for sp in uni._block_specs)
                     uni._union_pdr = float(cfg["union_pdr"][()])
                     uni._union_mdr = float(cfg["union_mdr"][()])
                     if "union_learn_dma" in cfg:
@@ -7523,10 +7682,18 @@ class AutoFFSUniverse(StaticFFSUniverse):
         """Geometry handed to a ``block_builder``. ``pdr``/``mdr`` are the
         universe's configured DMA rates: the config route feeds them to
         ``GridBlock.build`` for you, so a builder has to be told them or it
-        silently runs different rates than the universe was asked for."""
+        silently runs different rates than the universe was asked for.
+
+        ``additive_logscore`` is here for exactly that reason. It changes which
+        objective each family's discount blocks are learned on, and a builder that
+        does not read it silently takes ``GridBlock``'s default (``False``) while
+        the universe reports the value it was given — so
+        ``grid_additive_logscore=True`` looked applied and was not. A builder is
+        free to ignore the key, but it can no longer be unable to see it."""
         return {"period": self.grid_period, "warmup": self.grid_warmup,
                 "h": self._fit_h_template,
-                "pdr": self.dma_pdr, "mdr": self.dma_mdr}
+                "pdr": self.dma_pdr, "mdr": self.dma_mdr,
+                "additive_logscore": self.grid_additive_logscore}
 
     def _grid_block(self, init_data=None):
         if self.block_builder is not None:
@@ -7810,6 +7977,81 @@ class AutoFFSUniverse(StaticFFSUniverse):
         bundle = ForecastBundle(loc_out, var_out)
         return (bundle, traces) if return_trace else bundle
 
+    def origin_state(self, unique_ids=None):
+        """Read-only: every worker's forecast-origin state, read from disk.
+
+        The universe-level face of :meth:`GridBlock.origin_state
+        <DLMAX.ffs.grid_block.GridBlock.origin_state>`, concatenated over
+        batches in the order of the returned ``"unique_id"`` list. Padding
+        slots and inactive series are dropped. ``unique_ids`` restricts the
+        result to those series, in their batch order.
+
+        Returns a dict:
+
+        * ``"unique_id"`` ``list``, ``"last_ds"`` ``list``: the series and
+          their forecast origins;
+        * ``"state"``: each :func:`~DLMAX.ffs.discount_grid.origin_state`
+          key as an ``(n_series, M, ...)`` array (``C`` includes ``s``; the
+          discount is the EFFECTIVE one the forecast uses);
+        * ``"Wc"`` ``(n_series, M)``: the DMA weights;
+        * ``"seed_lags"`` ``(n_series, n_regs)`` for an AR tail, else ``None``;
+        * ``"n_regs"``, ``"reg_offset"``: the regression tail's geometry.
+
+        :func:`~DLMAX.ffs.discount_grid.forecast_from_state` applied to a
+        series' and worker's slice reproduces :meth:`forecast`'s per-worker
+        predictive exactly. Single-block grid universes only, so the default
+        needs ``diff_ar=False``.
+        """
+        if not self._grid_mode:
+            raise ValueError(
+                "origin_state reads the grid (wing) carry; this universe is on "
+                "the legacy multi-model path (grid_period=None).")
+        if self._multiblock:
+            raise NotImplementedError(
+                "origin_state is not wired for the grid MULTI-block path: the "
+                "union combines per-block forecasts under its own carry. The "
+                "default universe is multi-block since 0.4.0; create it with "
+                "diff_ar=False for the wing alone.")
+        if self._manifest is None or len(self._manifest) == 0:
+            raise RuntimeError("origin_state before fit (no batches).")
+        want = None if unique_ids is None else set(map(str, unique_ids))
+        cfg = self._grid_cfg()
+        active_man = self._manifest[self._manifest["active"]]
+        parts, ids, origins, geom = [], [], [], None
+        for bid in sorted(set(active_man["batch_id"].astype(int))):
+            path = self._batch_path(bid)
+            srs_ids, active_arr, last_ds = _load_batch_meta(path)
+            keep = [j for j, (u, a) in enumerate(zip(srs_ids, active_arr))
+                    if a and not str(u).startswith(_PAD_PREFIX)
+                    and (want is None or str(u) in want)]
+            if not keep:
+                continue
+            block = _grid_block_from_cfg(cfg)
+            block.load(path)
+            st = block.origin_state()
+            sl = block.seed_lags
+            idx = np.asarray(keep)
+            parts.append({
+                "state": {k: np.asarray(v)[idx] for k, v in st["state"].items()},
+                "Wc": np.asarray(st["Wc"])[idx],
+                "seed_lags": None if sl is None else np.asarray(sl)[idx]})
+            geom = (st["n_regs"], st["reg_offset"], st.get("ar_lags"))
+            ids += [srs_ids[j] for j in keep]
+            origins += [last_ds[srs_ids[j]] for j in keep]
+        if not parts:
+            raise ValueError("origin_state: none of the requested series is "
+                             "active in this universe.")
+        keys = parts[0]["state"].keys()
+        return {
+            "unique_id": ids, "last_ds": origins,
+            "state": {k: np.concatenate([p_["state"][k] for p_ in parts])
+                      for k in keys},
+            "Wc": np.concatenate([p_["Wc"] for p_ in parts]),
+            "seed_lags": (None if parts[0]["seed_lags"] is None
+                          else np.concatenate([p_["seed_lags"] for p_ in parts])),
+            "n_regs": geom[0], "reg_offset": geom[1], "ar_lags": geom[2],
+        }
+
     def flush(self):
         """Persist carries advanced under ``fwd_filter(persist=False)``.
 
@@ -7857,15 +8099,18 @@ class AutoFFSUniverse(StaticFFSUniverse):
         cfg = self._grid_cfg()
         args_list = []
         for bid in batch_ids:
-            exog_future = None
+            exog_future = exog_future_var = None
             if self.exog_provider is not None:
-                # the known future design over the h dates after this batch's
-                # origin, exactly as the legacy predict path builds it
+                # the future design over the h dates after this batch's origin,
+                # exactly as the legacy predict path builds it -- and, with a
+                # variance provider, how uncertain those future values are
                 srs_ids_b, active_arr, last_ds_b = _load_batch_meta(self._batch_path(bid))
                 act_sid = next(s for s, a in zip(srs_ids_b, active_arr) if a)
-                exog_future = self._materialise_exog(
-                    srs_ids_b, self._future_ds(last_ds_b[act_sid], h))
-            args_list.append((self._batch_path(bid), h, cfg, exog_future))
+                future_ds = self._future_ds(last_ds_b[act_sid], h)
+                exog_future = self._materialise_exog(srs_ids_b, future_ds)
+                exog_future_var = self._materialise_exog_var(srs_ids_b, future_ds)
+            args_list.append((self._batch_path(bid), h, cfg, exog_future,
+                              exog_future_var))
         worker = (_multiblock_predict_batch_file if self._multiblock
                   else _grid_predict_batch_file)
         results = stub._dispatch(worker, args_list)             # in-process or dask

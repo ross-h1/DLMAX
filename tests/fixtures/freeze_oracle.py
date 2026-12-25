@@ -1,6 +1,6 @@
 """Freeze a reference oracle for the Quintana/West MVDLM. Recreates Phase 0.75.
 
-    python diagnostics/freeze_oracle.py [--out diagnostics/oracle_qw.npz]
+    python tests/fixtures/freeze_oracle.py [--outdir DIR]
 
 Why this exists again
 ---------------------
@@ -50,12 +50,32 @@ exists. An oracle that avoided it would miss the one numerically delicate part.
 Freeze this BEFORE changing ``sqrtH`` to DLMAX's clipping convention. That
 change is deliberate and expected to move ``sqrtH``; the point of freezing first
 is that the delta is measured rather than absorbed.
+
+Re-frozen 2026-11-21
+--------------------
+The September fixtures stopped reproducing bitwise on the development machine
+(macOS 27.0.1, jax/jaxlib 0.10.0). The code at ``v0.3.0`` was unchanged and the
+results were identical run to run, so this was platform drift: the same
+computation rounding differently, from ``t = 0`` on. Re-running this script
+gave **bitwise-identical inputs** (every ``in_*`` array). Every output moved by
+at most about ``1e-13`` relative, except two:
+
+* ``params_sqrtH``: a symmetric root is defined only up to rotation within
+  near-tied eigenvalues, so an ulp change in ``H`` rotates it (the tests check
+  ``sqrtH sqrtH' == H``, not its entries);
+* ``bs_ts``: the backward draw is built from that root, so the same variates
+  give a different realisation (about 2-3.5% of magnitude), with the same
+  distribution.
+
+The re-freeze also absorbs the scanned covariance-path build (``49b0920``),
+which moves the path by about one ulp on its own. The exact gates are
+therefore a per-platform contract. ``tests/test_mvdlm_streaming.py`` holds
+tolerance gates against the same fixtures, which travel across platforms.
 """
 from __future__ import annotations
 
 import argparse
 import os
-import sys
 
 import numpy as np
 import jax
@@ -65,9 +85,7 @@ import jax.numpy as jnp
 from jax import random
 from jax.scipy.linalg import block_diag
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import mvdlm
+from DLMAX import mvdlm
 
 T = 96          # periods, as the original
 Q = 4           # series. Small on purpose: see departure (2) above.

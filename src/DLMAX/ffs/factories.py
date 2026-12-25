@@ -233,8 +233,10 @@ def make_ffs_universe(
         dlm.set_monitor(float(monitor_tau))
 
     # NOTE (future work): multiplicative-trend universes (MMM, MMN) would be
-    # added via a `multiplicative` flag on LocalTrend (mirroring
-    # Fourier.multiplicative), not as a separate factory. Out of scope here.
+    # added via the `multiplicative` flag on LocalTrend, not as a separate
+    # factory. The flag currently RAISES: marking the trend slot in F_fn is a
+    # no-op (its F entry is 0), so a real multiplicative trend first needs a
+    # state-dependent G linearised in the time update. Out of scope here.
 
     # Stash the metadata assemble_models needs for legacy descriptor
     # translation. trend_damping_keys reflects the damping grid order so the

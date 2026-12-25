@@ -45,8 +45,17 @@ class ComponentBlock(StaticBlock):
         super().__init__(
             season_length=None, n_seas_comps=None, warmup=warmup,
             dma_pdr=dma_pdr, dma_mdr=dma_mdr, monitor_tau=None,
+            # Derived, not asked for. The DLM already says whether it carries an
+            # AR tail, and the CV path refuses an AR tail without this flag --
+            # which this block gave no way to set, so a DSL AR model could not
+            # be cross-validated at all.
+            include_ar=self._is_autoregressive(),
             universe_builder=self._universe_builder,
         )
+
+    def _is_autoregressive(self) -> bool:
+        return any(getattr(c, "is_autoregressive", False)
+                   for c in self._dlm.components)
 
     def _has_sweep(self) -> bool:
         dlm = self._dlm

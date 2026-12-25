@@ -1,7 +1,7 @@
 """DLMAX — Dynamic Linear Models in JAX.
 
 DLMAX provides Bayesian dynamic linear model (DLM) forecasting with dynamic
-model averaging (DMA), exposed through a high-level fit / update / predict
+model averaging (DMA), exposed through a high-level fit / update / forecast
 API over long-format DataFrames.
 
 The supported public API is re-exported here and enumerated in ``__all__``.

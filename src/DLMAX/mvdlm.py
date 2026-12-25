@@ -26,11 +26,17 @@ Taking the **vector** as canonical is what lets DLMAX's ``Component`` API drive
 this model: components emit per-state discount vectors, and the congruence is
 formed here rather than being a second thing components must know how to emit.
 """
+import numpy as np
+import jax
 import jax.numpy as jnp
 from jax import random, vmap
 from jax.lax import scan
 
-from DLMAX.wishart import wishart_step, wishart_scan
+from DLMAX.wishart import wishart_step, wishart_step_expected, wishart_scan
+from DLMAX.dlm_core import MVForecastBundle, AR_STATIONARITY_EPS
+
+
+_MISSING_MODES = ("raise", "conditional_mean", "forecast")
 
 
 def congruence(disc_rates):
@@ -159,6 +165,208 @@ class CovariancePath:
         return self.C.shape[0]
 
 
+def design_path(F, T, p, X=None):
+    """The per-step design ``F_t``, ``(T, p)`` -- the one definition of it.
+
+    ``F_t = [F_structural ; x_t]`` where ``x_t`` is row ``t`` of ``X`` and
+    ``F_structural`` is the leading ``p - k`` entries of ``F``. This is
+    ``uv_dlm``'s convention: a ``regressors`` argument fills the LAST
+    ``n_regressors`` slots of the design and leaves the structural part alone,
+    and ``_build_covariance_path`` drives ``uv_dlm`` with exactly that.
+
+    It exists because the design must reach BOTH the covariance path (through
+    ``Q_t`` and ``A_t``) and the mean recursion (through ``f_t`` and the
+    innovation). Building it twice invites the two to drift apart, and a filter
+    whose gain assumes one design while its innovation uses another is
+    internally inconsistent -- it drives the tail states with an error that
+    does not belong to them, and returns finite, plausible, wrong numbers.
+    ``X = None`` broadcasts the constant ``F`` over the ``T`` axis.
+    """
+    Fv = jnp.asarray(F).reshape(-1)
+    if X is None:
+        return jnp.broadcast_to(Fv, (T, p))
+    X = jnp.asarray(X, dtype=jnp.float64)
+    if X.ndim != 2 or X.shape[0] != T:
+        raise ValueError(f"X must be (T, k) with T={T}; got {X.shape}")
+    k = int(X.shape[1])
+    if k >= p:
+        raise ValueError(
+            f"the regressor tail cannot be the whole state: X is {k} wide "
+            f"and the state is {p}")
+    return jnp.concatenate([jnp.broadcast_to(Fv[:p - k], (T, p - k)), X],
+                           axis=1)
+
+
+def var_design(Y, n_lags):
+    """``(Y, n_lags) -> (Y_trim, X)``: a VAR's targets and its lag design.
+
+    For ``Y`` of shape ``(T, q)`` and ``L = n_lags``::
+
+        Y_trim = Y[L:]                                 (T - L, q)
+        X[i]   = [Y[i+L-1] , Y[i+L-2] , ... , Y[i]]    (T - L, L * q)
+
+    LAG-MAJOR and MOST-RECENT-FIRST, each lag contributing its ``q`` values in
+    series order. That is exactly the block :meth:`mv_dlm.forecast_sample`
+    rebuilds from its own draws with ``lags.reshape(-1)``, and the two must
+    agree. A series-major ``X`` is just as good a regression, so the filter
+    accepts it without complaint; only the forecast then disagrees with the
+    fit, by a finite, plausible amount. With ``n_lags = 1`` the two layouts
+    coincide, which is how the mismatch stays hidden until it is not.
+
+    The first ``L`` rows have no complete lag window and are DROPPED, not
+    zero-padded: a padded pre-sample is data the model never saw, fed to it as
+    if it had.
+    """
+    Y = jnp.asarray(Y, dtype=jnp.float64)
+    if Y.ndim != 2:
+        raise ValueError(
+            f"Y must be (T, q); got shape {Y.shape}. A single series is "
+            "(T, 1): a length-T vector is not T series.")
+    T = Y.shape[0]
+    if int(n_lags) != n_lags or not 1 <= n_lags < T:
+        raise ValueError(
+            f"n_lags must be an integer in 1..{T - 1} for T={T}; got {n_lags}")
+    L = int(n_lags)
+    # Block j is lag j + 1: rows shifted down by j + 1, aligned on the target.
+    X = jnp.concatenate([Y[L - 1 - j:T - 1 - j] for j in range(L)], axis=1)
+    return Y[L:], X
+
+
+class _SharedCovEngine:
+    """The scale-free covariance recursion, as ONE step of ``uv_dlm``'s kernel.
+
+    The single definition of how the shared covariance advances. Both faces of
+    :class:`mv_dlm` reach it: :func:`_build_covariance_path` scans it over a
+    known design, and :meth:`mv_dlm.fwd_filter` steps it once per observation
+    when no cached path covers the step. Two faces, one recursion, so they
+    cannot drift apart.
+
+    It is ``dlm_uv_fwd_qr_step`` itself, the library's QR-root, Joseph-form
+    update, fed exactly what ``uv_dlm.fwd_filter`` would feed it for a
+    one-series model with a static discount, zero data, ``V0 = nu0 = 1`` and
+    ``variance_power = 1``. Only the Python loop around it is gone. That loop
+    ran the vmapped kernel EAGERLY, op by op, at about 6 ms a step; scanned, or
+    jitted for one step, it costs microseconds.
+
+    The data really is irrelevant: ``C* = Z'Z / s`` is independent of ``y``
+    because the variance law is the identity. That is why the observation fed
+    in is zero. A NaN instead makes the kernel take its missing-observation
+    branch, ``C_t = R_t``, which is the exact update for a step on which no
+    series is observed.
+    """
+
+    def __init__(self, F, G, C0, delta_M, k=0):
+        from DLMAX.dlm_core import uv_dlm, vdlm_uv_fwd_qr_step
+        from DLMAX.ffs import devices
+
+        G = jnp.asarray(G)
+        p = G.shape[0]
+        Fv = jnp.asarray(F).reshape(-1)
+        disc = jnp.diag(delta_M)    # per-state rate; the congruence is off-diag
+        if k == 0:
+            reg_kw = {"n_regressors": 0}
+        else:
+            reg_kw = dict(
+                n_regressors=k,
+                regression_G=jnp.eye(k),  # the tail's own transition
+                # Three arguments that must be given together, none of which
+                # names its cause when omitted: without regressors_0 an internal
+                # concat comes out the wrong length, and mult_comps otherwise
+                # defaults to the STRUCTURAL width rather than p.
+                regressors_0=jnp.zeros(k),
+                mult_comps=jnp.zeros(p),
+            )
+        model = uv_dlm(
+            series_ids=[0], F=Fv[:p - k],
+            G=G if k == 0 else G[:p - k, :p - k],
+            m0=jnp.zeros((1, p)), C0=jnp.asarray(C0)[jnp.newaxis],
+            V0=jnp.ones(1), nu0=jnp.ones(1),
+            # adapt=None makes the discount static, which leaves
+            # disc_rates_norm inert and disc_rates_damped as the applied rate.
+            # This is the one place that slot is used for something other than
+            # a damped trend's phi**2, and it is safe only because the adaptive
+            # envelope is switched off.
+            disc_rates_norm=jnp.ones(p),
+            disc_rates_damped=disc,
+            variance_disc=1.0, variance_power=1.0,
+            device=devices.host_device, adapt=None, **reg_kw,
+        )
+
+        # Exactly the arguments uv_dlm.fwd_filter assembles, built once.
+        n = model.n_series + model.n_pad
+        disc_mtx = model._disc_mtx()
+        vd = jnp.broadcast_to(
+            jnp.atleast_1d(model.variance_disc).reshape(-1)[:1], (n, 1))
+        vp = jnp.broadcast_to(
+            jnp.atleast_1d(model.variance_power).reshape(-1)[:1], (n, 1))
+        mc = jnp.broadcast_to(
+            jnp.atleast_2d(model.mult_comps), (n, model.mult_comps.shape[-1]))
+        Gb = (jnp.ones((n, 1, 1)) * model.G[jnp.newaxis] if k == 0
+              else model._broadcast_G(None))
+
+        def step(state, Ft, y):
+            # Ft (p,) is this step's design; y is 0.0 (observed) or NaN (no
+            # series observed at this step). Padding rows are never read.
+            data_t = {"F": jnp.broadcast_to(Ft, (n, p)), "G": Gb,
+                      "y": jnp.full((n, 1), y, dtype=jnp.float64)}
+            state, _ = vdlm_uv_fwd_qr_step(disc_mtx, vd, vp, mc, state, data_t)
+            return state
+
+        self.n, self.p = n, p
+        self._step = step
+        self._jstep = jax.jit(step)
+        # The kernel promotes s and nu from (n,) to (n, 1) on its first step;
+        # start them there so the scan carry has a fixed shape. Values are
+        # untouched.
+        st = model.dlm_state
+        self.state0 = {"m": st["m"], "Z": st["Z"],
+                       "s": jnp.reshape(st["s"], (n, 1)),
+                       "nu": jnp.reshape(st["nu"], (n, 1))}
+
+    @staticmethod
+    def C_of(state):
+        """Scale-free ``C* = Z'Z / s`` for the one real series, ``(p, p)``."""
+        Z = state["Z"][0]
+        return (Z.T @ Z) / state["s"][0, 0]
+
+    def state_from(self, C):
+        """A kernel state whose scale-free covariance is ``C``.
+
+        For resuming the recursion from a cached path's last ``C``. Exact,
+        because ``C*`` does not depend on ``s`` or ``nu`` when the variance law
+        is the identity: any root with ``Z'Z = C`` at ``s = 1`` continues it.
+        The symmetric root, not a Cholesky, because seasonal priors make ``C``
+        singular by construction.
+        """
+        from DLMAX.smoother import _sym_sqrt
+        root, _clip = _sym_sqrt(jnp.asarray(C)[jnp.newaxis])
+        Z = root[0].T                                   # Z'Z = root root' = C
+        n, p = self.n, self.p
+        return {"m": jnp.zeros((n, p)),
+                "Z": jnp.broadcast_to(Z, (n, p, p)),
+                "s": jnp.ones((n, 1)), "nu": jnp.ones((n, 1))}
+
+    def advance(self, state, Ft, observed=True):
+        """One step, jitted. ``observed=False`` takes ``C_t = R_t``."""
+        return self._jstep(state, jnp.asarray(Ft, dtype=jnp.float64),
+                           0.0 if observed else jnp.nan)
+
+    def scan(self, Fts):
+        """The covariance path over a ``(T, p)`` design, in one compiled scan.
+
+        Returns ``Z`` ``(T, 1, p, p)`` and ``s`` ``(T, 1, 1)`` for the real
+        series, the same trajectory ``uv_dlm.fwd_filter(trajectory=True)``
+        records.
+        """
+        def body(state, Ft):
+            state = self._step(state, Ft, 0.0)
+            return state, (state["Z"][:1], state["s"][:1])
+
+        _, (Z, s) = jax.jit(lambda st, F: scan(body, st, F))(
+            self.state0, jnp.asarray(Fts, dtype=jnp.float64))
+        return Z, s
+
+
 def _build_covariance_path(T, F, G, C0, delta_M, X=None):
     """Run the QR filter ONCE, on a single dummy series, and read the path off.
 
@@ -173,9 +381,16 @@ def _build_covariance_path(T, F, G, C0, delta_M, X=None):
     structural.
 
     Not a re-derivation of the recursion. The scale-free covariance recursion IS
-    ``dlm_uv_fwd_qr_step``, reached through a one-series :class:`uv_dlm` with a
+    ``dlm_uv_fwd_qr_step``, set up through a one-series :class:`uv_dlm` with a
     static discount, so this inherits the library's QR roots and Joseph-form
-    posterior rather than growing a second implementation free to drift.
+    posterior rather than growing a second implementation free to drift. See
+    :class:`_SharedCovEngine`, which :meth:`mv_dlm.fwd_filter` also steps.
+
+    The kernel is SCANNED, not called from a Python loop. The loop ran it
+    eagerly, op by op, at about 6 ms a step (17 s at ``T = 3000``); the scan
+    compiles the same operations once. Compiling them is not bitwise-neutral:
+    the path moves at the level of one ulp (about ``1e-15`` relative) against
+    the eager loop.
 
     Parameters
     ----------
@@ -196,17 +411,15 @@ def _build_covariance_path(T, F, G, C0, delta_M, X=None):
         window rather than a constant of the model, so a caller holding one
         must key it on that window.
     """
-    from DLMAX.dlm_core import uv_dlm
     from DLMAX.smoother import rts_smooth, _sym_sqrt
-    from DLMAX.ffs import devices
 
+    G = jnp.asarray(G)
     p = G.shape[0]
     disc = jnp.diag(delta_M)        # per-state rate; the congruence is off-diag
     Fv = jnp.asarray(F).reshape(-1)
 
     if X is None:
-        k, Fv_struct = 0, Fv
-        reg_kw = {"n_regressors": 0}
+        k = 0
     else:
         X = jnp.asarray(X, dtype=jnp.float64)
         if X.ndim != 2:
@@ -221,52 +434,22 @@ def _build_covariance_path(T, F, G, C0, delta_M, X=None):
             raise ValueError(
                 f"X is {k} wide against a {p}-state model: the design tail "
                 "cannot be the whole state, there must be a structural part.")
-        # uv_dlm takes the STRUCTURAL design and fills the last n_regressors
-        # slots per step from `regressors`, which is exactly the shape wanted
-        # here -- so drive that rather than inventing a second mechanism.
-        Fv_struct = Fv[:p - k]
-        reg_kw = dict(
-            n_regressors=k,
-            regression_G=jnp.eye(k),  # the tail's own transition
-            # Three arguments that must be given together, none of which names
-            # its cause when omitted: without regressors_0 an internal concat
-            # comes out the wrong length, and mult_comps otherwise defaults to
-            # the STRUCTURAL width rather than p.
-            regressors_0=jnp.zeros(k),
-            mult_comps=jnp.zeros(p),
-        )
 
-    model = uv_dlm(
-        series_ids=[0], F=Fv_struct,
-        G=G if k == 0 else jnp.asarray(G)[:p - k, :p - k],
-        m0=jnp.zeros((1, p)), C0=jnp.asarray(C0)[jnp.newaxis],
-        V0=jnp.ones(1), nu0=jnp.ones(1),
-        # adapt=None makes the discount static, which leaves disc_rates_norm
-        # inert and disc_rates_damped as the applied rate. This is the one place
-        # that slot is used for something other than a damped trend's phi**2,
-        # and it is safe only because the adaptive envelope is switched off.
-        disc_rates_norm=jnp.ones(p),
-        disc_rates_damped=disc,
-        variance_disc=1.0, variance_power=1.0,
-        device=devices.host_device, adapt=None, **reg_kw,
-    )
-    if k == 0:
-        for _ in range(T):
-            model.fwd_filter(jnp.zeros(1), trajectory=True)
-    else:
-        for t in range(T):
-            model.fwd_filter(jnp.zeros(1), regressors=X[t][jnp.newaxis, :],
-                             trajectory=True)
+    # uv_dlm's own kernel, scanned over the design. The design is
+    # design_path's, which is uv_dlm's convention: the structural part, then
+    # x_t in the last k slots -- exactly what its `regressors` argument fills.
+    engine = _SharedCovEngine(Fv, G, C0, delta_M, k=k)
+    Z, s_path = engine.scan(design_path(Fv, T, p, X))   # (T,1,p,p), (T,1,1)
 
-    traj = model.trajectory
     # C* = Z'Z / s. With var_power == 1 the stored s is the un-normalised scale,
     # so this is exact; a variance law would make C depend on the fitted mean
     # and the whole collapse would fail.
-    Z = traj["Z"]                                       # (T, 1, p, p)
-    s = jnp.asarray(traj["s"]).reshape(T, 1, 1, 1)
+    s = s_path.reshape(T, 1, 1, 1)
     C = ((Z.swapaxes(-1, -2) @ Z) / s)[:, 0]            # (T, p, p), scale-free
 
-    sm = rts_smooth({"m": traj["m"], "Z": Z, "s": traj["s"]}, G, disc)
+    # The state means are never read here (the data is zero, so they stay at
+    # zero); rts_smooth needs the array only for its smoothed-mean output.
+    sm = rts_smooth({"m": jnp.zeros((T, 1, p)), "Z": Z, "s": s_path}, G, disc)
 
     # rts_smooth returns H for t = 0..T-2 (the step t -> t+1). The terminal
     # entry is C_T, because Theta_T is drawn from the filtered posterior.
@@ -302,8 +485,7 @@ def _build_covariance_path(T, F, G, C0, delta_M, X=None):
         A = (R @ Fc) / Q                                # (T, p, 1)
     else:
         # The effective design per step, (T, p). Only Q and A see it.
-        Ft = jnp.concatenate(
-            [jnp.broadcast_to(Fv_struct, (T, p - k)), X], axis=1)
+        Ft = design_path(Fv, T, p, X)
         Fc = Ft[:, :, jnp.newaxis]                      # (T, p, 1)
         # Written as the same matmul the constant branch uses rather than an
         # einsum. The two are mathematically identical but contract in a
@@ -351,6 +533,8 @@ class mv_dlm:
         Reuse a path built for an earlier period with identical ``F``, ``G``,
         ``C0`` and discount. Since the path does not depend on the data, this is
         free across a rolling origin and is the single largest saving available.
+        Without one, the path is built on first use (see :attr:`cov`), and only
+        by the retrospective face; :meth:`fwd_filter` never needs it.
 
     Notes
     -----
@@ -361,18 +545,29 @@ class mv_dlm:
 
     The API follows the rest of the library: :meth:`fwd_filter` advances one
     observation and returns the one-step-ahead predictive, :meth:`scan_filter`
-    advances many, :meth:`forecast` projects from the held state. The engines
+    advances many, :meth:`forecast` projects from the held state.
+
+    **Streaming has no horizon.** :meth:`fwd_filter` carries the shared
+    covariance itself, so it runs past ``len(data)`` for as long as
+    observations arrive; for a model that only streams, ``data`` may be an
+    empty ``(0, q)`` array. Once it has run, :meth:`forecast` and
+    :meth:`forecast_sample` start from the streamed state. The engines
     (``uv_dlm``, ``multi_model_dlm``) and the FFS blocks use the same three
     names for the same three things.
     """
 
     def __init__(self, data, F, G, m0, C0, V0, disc_mtx, cov_path=None,
-                 mult_comps=None, delta_sigma=None, n0=1.0, S0=None):
+                 mult_comps=None, delta_sigma=None, n0=1.0, S0=None, X=None,
+                 missing="raise"):
         if delta_sigma is not None and not (0.0 < float(delta_sigma) <= 1.0):
             # Checked here rather than T steps later inside a scan, where it
             # would surface as a NaN with nothing to attribute it to.
             raise ValueError(
                 f"delta_sigma must lie in (0, 1]; got {delta_sigma}")
+        if missing not in _MISSING_MODES:
+            raise ValueError(
+                f"missing must be one of {_MISSING_MODES}; got {missing!r}")
+        self.missing = missing
         Y = jnp.asarray(data)
         if bool(jnp.any(~jnp.isfinite(Y))):
             n_bad = int(jnp.sum(~jnp.isfinite(Y)))
@@ -382,7 +577,9 @@ class mv_dlm:
                 "from the shared one -- which invalidates the single-run "
                 "construction this model is built on. Handle missingness with a "
                 "data-augmentation Gibbs block, or group series by missingness "
-                "pattern and build one path per pattern.")
+                "pattern and build one path per pattern. To STREAM data with "
+                "gaps, pass it to fwd_filter on a model built with "
+                "missing='conditional_mean' (see fwd_filter).")
         if mult_comps is not None and bool(jnp.any(jnp.asarray(mult_comps))):
             # Required by the migration plan and never written until now.
             raise ValueError(
@@ -398,16 +595,71 @@ class mv_dlm:
         self.T, self.q = Y.shape
         self.p = self.G.shape[0]
 
+        # -- the per-step design ----------------------------------------
+        # `X` (T, k) drives the LAST k slots of F_t, exactly as
+        # _build_covariance_path defines it: F_t = [F_structural ; x_t]. The
+        # design has to reach the MEAN recursion as well as the covariance
+        # path -- the gain A_t is built from F_t, so an innovation computed
+        # against a different design makes the filter internally inconsistent
+        # and drives the tail states with an error that does not belong to
+        # them. `self._Ft` is (T, p) and is the single source of truth for
+        # every place the mean is formed.
+        self.X = None if X is None else jnp.asarray(X, dtype=jnp.float64)
+        self._Ft = design_path(self.F, self.T, self.p, self.X)
+
+        self.C0 = jnp.asarray(C0)
         if cov_path is None:
-            cov_path = _build_covariance_path(
-                self.T, self.F, self.G, jnp.asarray(C0), self.disc_mtx)
+            # Built on first use, by the `cov` property -- only the
+            # retrospective face (scan_filter, backward_sample, params, ...)
+            # needs the whole path. The streaming face carries the covariance
+            # itself, so a model that only streams never builds one.
+            pass
         elif cov_path.T < self.T:
             raise ValueError(
                 f"cov_path covers {cov_path.T} steps, data has {self.T}.")
-        self.cov = cov_path
+        else:
+            # A supplied path is otherwise taken on trust, and one built for a
+            # different design recreates the defect F_t was wired in to fix:
+            # the gain A_t from the path's design, the innovation from ours.
+            # Q_t = 1 + F_t' R_t F_t must hold for THIS model's F_t, and the
+            # path carries both R and Q, so that is checked. Same matmul form
+            # as _build_covariance_path. Only the leading self.T steps are
+            # compared: a longer path is reuse across a rolling origin.
+            Fc = self._Ft[:, :, jnp.newaxis]                 # (T, p, 1)
+            Q_check = 1.0 + jnp.swapaxes(Fc, -1, -2) @ cov_path.R[:self.T] @ Fc
+            if not bool(jnp.allclose(Q_check, cov_path.Q[:self.T],
+                                     rtol=1e-10, atol=0.0)):
+                raise ValueError(
+                    "cov_path was built for a different design from this "
+                    "model's: its Q_t does not equal 1 + F_t' R_t F_t for "
+                    "this model's F_t. The gain would come from one design "
+                    "and the innovation from another, which returns finite, "
+                    "plausible, wrong numbers. Build the path with the same "
+                    "F and X, or let the constructor build it.")
+        self._cov = cov_path
         self._filtered = None
         self._t = 0                      # observations absorbed by fwd_filter
         self._carry = (self.m0, 1, self.V0)
+
+        # -- the streaming face's shared covariance ---------------------
+        # The scale-free C_{t-1}, carried step by step so that fwd_filter has
+        # no horizon. While a cached path covers the step, A_t, Q_t and C_t
+        # are read from it (bitwise what they always were); past it, or with
+        # no path at all, one step of _SharedCovEngine advances it. The engine
+        # and its kernel state are created on first need.
+        self._C_now = self.C0
+        self._engine = None
+        self._kstate = None
+        self._off_path = False           # an empty step left the cached path
+        self._y_seen = []                # streamed observations, for seeds
+
+        # -- missing-data bookkeeping (fwd_filter, missing != "raise") ------
+        self._n_cells_missing = 0
+        self._n_steps_partial = 0
+        self._n_steps_empty = 0
+        self._gap_run = np.zeros(self.q, dtype=int)
+        self._gap_max = np.zeros(self.q, dtype=int)
+        self._warned_fill = False
 
         # -- Sigma learning, opt-in -------------------------------------
         # OFF by default, and deliberately so. The full path is (T, q, q);
@@ -426,24 +678,175 @@ class mv_dlm:
         self.sigma_scale_now = self.S0 if delta_sigma is not None else None
         self.sigma_dof_now = self.n0 if delta_sigma is not None else None
 
+    # -- the covariance path, built on first use ---------------------------
+
+    @property
+    def cov(self):
+        """The :class:`CovariancePath` over the held data, built on first use.
+
+        A supplied ``cov_path`` is returned as given. Otherwise the path is
+        built for ``len(data)`` steps the first time anything needs it -- the
+        retrospective face does; :meth:`fwd_filter` does not.
+        """
+        if self._cov is None:
+            self._cov = _build_covariance_path(
+                self.T, self.F, self.G, self.C0, self.disc_mtx, X=self.X)
+        return self._cov
+
+    @cov.setter
+    def cov(self, value):
+        self._cov = value
+
     # -- streaming face ----------------------------------------------------
 
-    def fwd_filter(self, yt):
+    def _step_design(self, x):
+        """``F_t`` ``(p,)`` for the step about to be taken.
+
+        From ``X`` while it covers the step; from ``x`` beyond it. Taking both
+        for the same step is refused rather than resolved, since silently
+        preferring either would leave the caller unsure which design ran.
+        """
+        t = self._t
+        if self.X is None:
+            if x is not None:
+                raise ValueError(
+                    "x was supplied but this model has no regressor tail (it "
+                    "was built without X), so there is nothing to put it in.")
+            return self._Ft[0] if self.T else jnp.asarray(self.F).reshape(-1)
+        k = int(self.X.shape[1])
+        if t < self.X.shape[0]:
+            if x is not None:
+                raise ValueError(
+                    f"step {t} is covered by the X given at construction; x is "
+                    "only for steps beyond it.")
+            return self._Ft[t]
+        if x is None:
+            raise ValueError(
+                f"step {t} is past the {self.X.shape[0]} rows of X, so this "
+                f"step's regressors must be passed as x ({k},).")
+        xv = jnp.asarray(x, dtype=jnp.float64).reshape(-1)
+        if xv.shape != (k,):
+            raise ValueError(f"x must be ({k},); got {jnp.shape(x)}")
+        return design_path(self.F, 1, self.p, xv[jnp.newaxis])[0]
+
+    def _cached(self):
+        """Does a cached path cover the step about to be taken?
+
+        A path built or supplied for this model is validated against its design
+        over the leading ``T`` steps only, so with a regressor tail the cache
+        is trusted for exactly those. A constant design has nothing to
+        mismatch, so a longer supplied path covers its whole length.
+        """
+        if self._cov is None or self._off_path:
+            return False
+        limit = self._cov.T if self.X is None else min(self._cov.T, self.T)
+        return self._t < limit
+
+    def _step_gain(self, Ft):
+        """``(A_t, Q_t)`` for the step about to be taken, without advancing.
+
+        Read from the cached path while it covers the step. Otherwise formed
+        from the carried ``C_{t-1}`` exactly as :func:`_build_covariance_path`
+        forms them from its ``C``: the prior ``R = (G C G') / Delta``
+        (elementwise -- ``Delta`` is the congruence matrix), then
+        ``Q = 1 + F' R F`` and ``A = R F / Q``.
+        """
+        if self._cached():
+            return self._cov.A[self._t], self._cov.Q[self._t]
+        R = (1.0 / self.disc_mtx) * (self.G @ self._C_now @ self.G.T)
+        Fc = Ft.reshape(self.p, 1)
+        Q = 1.0 + Fc.T @ R @ Fc                          # (1, 1); the 1 is V
+        return (R @ Fc) / Q, Q
+
+    def _advance_cov(self, Ft, observed=True):
+        """Move the carried shared covariance on by one step.
+
+        ``observed=False`` is a step on which NO series was observed: the
+        kernel's missing-observation branch, ``C_t = R_t``. A cached path
+        assumes every step observed, so from then on it no longer describes
+        this stream and is not read again.
+        """
+        if not observed:
+            self._off_path = True
+        if self._cached():
+            self._C_now = self._cov.C[self._t]
+            self._kstate = None          # resume from C if the cache runs out
+            return
+        if self._engine is None:
+            k = 0 if self.X is None else int(self.X.shape[1])
+            self._engine = _SharedCovEngine(self.F, self.G, self.C0,
+                                            self.disc_mtx, k=k)
+        if self._kstate is None:
+            self._kstate = (self._engine.state0 if self._t == 0
+                            else self._engine.state_from(self._C_now))
+        self._kstate = self._engine.advance(self._kstate, Ft, observed)
+        self._C_now = self._engine.C_of(self._kstate)
+
+    def fwd_filter(self, yt, x=None):
         """Advance one observation; return the one-step-ahead predictive.
 
         The STEP face, with the same contract as ``uv_dlm.fwd_filter`` and
         ``multi_model_dlm.fwd_filter``: the predictive belongs to the carry as
         it stood BEFORE ``yt``, which is what ``yt`` is scored against.
 
+        **No horizon.** The shared covariance is carried step by step, so this
+        runs for as long as observations arrive, independent of ``len(data)``.
+        While a cached :attr:`cov` covers the step, ``A_t`` and ``Q_t`` come
+        from it; past it, or when no path was ever built, one step of the same
+        QR kernel the path is built from advances the covariance. Only the
+        retrospective face (:meth:`scan_filter`, :meth:`backward_sample`,
+        :meth:`params`, ...) needs a whole path, and builds it on first use.
+
         Parameters
         ----------
         yt : array ``(q,)``
+        x : array ``(k,)``, optional
+            This step's regressors, for a model with a regressor tail, at steps
+            beyond the ``X`` given at construction. Refused at a step ``X``
+            already covers, and for a model with no tail.
 
         Returns
         -------
         ForecastBundle
             ``loc`` ``(q,)`` and ``var`` ``(q,)``, the per-series predictive
             variance ``Q_t * scale_{t-1}``.
+
+        Missing values
+        --------------
+        Non-finite entries of ``yt`` are refused unless the model was built
+        with ``missing="conditional_mean"`` or ``missing="forecast"``.
+        :meth:`scan_filter` and the constructor's ``data`` always refuse them.
+
+        * **No series observed:** the exact update. The means are not updated
+          (``m_t = a_t``), the shared covariance takes ``C_t = R_t``, and the
+          scale, its degrees of freedom and any learned ``Sigma`` carry forward
+          unchanged, as ``uv_dlm`` does.
+        * **Some series observed:** the missing block ``y_m`` is filled with
+          an estimate and the step proceeds as if complete.
+          ``"conditional_mean"`` uses ``E[y_m | y_o]``,
+          ``f_m + Sigma_mo Sigma_oo^-1 (y_o - f_o)`` under the current
+          ``Sigma`` estimate (``Q_t`` cancels). The state mean is linear in
+          ``y``, so this gives the EXACT posterior mean given ``Sigma``, and
+          the missing series borrow strength from the observed ones.
+          ``"forecast"`` uses ``f_m`` and ignores the other series. The two
+          coincide while ``Sigma`` is diagonal, which it is whenever
+          ``delta_sigma`` is ``None``.
+
+          The scale and ``Sigma`` are updated from the EXPECTED sufficient
+          statistic ``E[e e' | e_o] / Q``
+          (:func:`DLMAX.wishart.wishart_step_expected`), never from the
+          filled value as if it had been seen, which would shrink them. A
+          missing series uncorrelated with the rest keeps its variance
+          estimate. ``"forecast"`` takes the missing block as independent of
+          the observed one in that statistic, matching its fill.
+
+          **The approximation:** the shared covariance contracts as if ``y_m``
+          had been observed, because one shared ``C`` cannot both contract for
+          the observed series and not for the missing ones. The filled series
+          are therefore somewhat overconfident afterwards. The effect is small
+          for an isolated gap, grows with the gap's length, and decays at the
+          discount rate once data resumes. :meth:`missing_summary` reports how
+          much was filled, and the first partial fill warns.
 
         Notes
         -----
@@ -468,19 +871,34 @@ class mv_dlm:
         :meth:`forecast_sample` and as ``right_factor`` for ``ffbs``.
         """
         from DLMAX.dlm_core import ForecastBundle
-        if self._t >= self.cov.T:
+        y = jnp.asarray(yt, dtype=jnp.float64).reshape(self.q)
+        obs = np.isfinite(np.asarray(y))
+        if not obs.all() and self.missing == "raise":
             raise ValueError(
-                f"fwd_filter past the covariance path: {self._t} steps taken, "
-                f"path covers {self.cov.T}. The path is built for a fixed T.")
-        y = jnp.asarray(yt).reshape(self.q)
+                f"yt has {int((~obs).sum())} non-finite entries at step "
+                f"{self._t}. Build the model with missing='conditional_mean' "
+                "(or 'forecast') to stream data with gaps; see fwd_filter.")
         m, n, scale = self._carry
-        A, Q = self.cov.A[self._t], self.cov.Q[self._t]
+        Ft_v = self._step_design(x)
+        A, Q = self._step_gain(Ft_v)
 
+        Ft = Ft_v.reshape(1, self.p)                     # (1, p)
         a = self.G @ m                                   # (p, q)
-        f = (self.F.T @ a).reshape(self.q)               # (q,)
-        error = y.reshape(1, self.q) - self.F.T @ a      # (1, q)
-        m_new = a + A @ error
-        scale_new = (error ** 2 / Q + scale * n) / (n + 1)
+        f = (Ft @ a).reshape(self.q)                     # (q,)
+        if not obs.any():
+            return self._fwd_filter_empty(a, f, Q, Ft_v)
+        if obs.all():
+            error = y.reshape(1, self.q) - Ft @ a        # (1, q)
+            m_new = a + A @ error
+            scale_new = (error ** 2 / Q + scale * n) / (n + 1)
+            expected = None
+        else:
+            error, expected = self._fill_missing(y, f, Q, scale, obs)
+            m_new = a + A @ error
+            # E[e_j^2 | e_o] / Q on the diagonal: e_j^2 / Q itself for an
+            # observed series, so those entries update exactly as above.
+            scale_new = ((jnp.diagonal(expected).reshape(1, self.q)
+                          + scale * n) / (n + 1))
 
         # The predictive belongs to D_{t-1}, so the PRIOR scale is used -- the
         # one in the carry above, not scale_new. With learning on that is the
@@ -491,11 +909,149 @@ class mv_dlm:
         var = (Q.reshape(()) * prior).reshape(self.q)
         self._carry = (m_new, n + 1, scale_new)
         if self.delta_sigma is not None:
-            self.sigma_scale_now, self.sigma_dof_now = wishart_step(
-                self.sigma_scale_now, self.sigma_dof_now,
-                error.reshape(self.q), Q.reshape(()), self.delta_sigma)
+            if expected is None:
+                self.sigma_scale_now, self.sigma_dof_now = wishart_step(
+                    self.sigma_scale_now, self.sigma_dof_now,
+                    error.reshape(self.q), Q.reshape(()), self.delta_sigma)
+            else:
+                self.sigma_scale_now, self.sigma_dof_now = wishart_step_expected(
+                    self.sigma_scale_now, self.sigma_dof_now, expected,
+                    self.delta_sigma)
+        self._advance_cov(Ft_v)
+        # The filled value stands in for a gap, so lags built from the stream
+        # (forecast_sample's seed) have a number to use.
+        self._y_seen.append(f + error.reshape(self.q))
+        self._note_missing(obs)
         self._t += 1
         return ForecastBundle(f, var)
+
+    def _fill_missing(self, y, f, Q, scale, obs):
+        """``(error, E[e e' | e_o] / Q)`` for a partly observed step.
+
+        ``error`` is ``(1, q)``: the observed errors, and ``e_hat_m`` in the
+        missing slots, so ``f + error`` is the filled observation.
+        """
+        o, mi = np.flatnonzero(obs), np.flatnonzero(~obs)
+        Sig = (self.sigma_scale_now if self.delta_sigma is not None
+               else jnp.diag(scale.reshape(self.q)))
+        e_o = (y - f)[o]
+        S_mo, S_oo, S_mm = Sig[np.ix_(mi, o)], Sig[np.ix_(o, o)], Sig[np.ix_(mi, mi)]
+        if self.missing == "conditional_mean":
+            # K = Sigma_mo Sigma_oo^-1, via a solve against the symmetric S_oo.
+            K = jnp.linalg.solve(S_oo, S_mo.T).T                 # (|m|, |o|)
+            e_m = K @ e_o
+            cond = S_mm - K @ S_mo.T                             # Sigma_m|o
+        else:                                                    # "forecast"
+            e_m = jnp.zeros(mi.size)
+            cond = S_mm
+        e = jnp.zeros(self.q).at[o].set(e_o).at[mi].set(e_m)
+        Qs = Q.reshape(())
+        expected = jnp.outer(e, e) / Qs
+        expected = expected.at[np.ix_(mi, mi)].add(0.5 * (cond + cond.T))
+        if not self._warned_fill:
+            import warnings
+            warnings.warn(
+                "mv_dlm.fwd_filter filled a partly missing observation. The "
+                "state means are exact given Sigma, but the shared covariance "
+                "contracts as if the gap had been observed, so the filled "
+                "series are somewhat overconfident afterwards -- more so for "
+                "long gaps. See missing_summary().", UserWarning, stacklevel=3)
+            self._warned_fill = True
+        return e.reshape(1, self.q), expected
+
+    def _fwd_filter_empty(self, a, f, Q, Ft_v):
+        """A step on which no series is observed: the exact update."""
+        from DLMAX.dlm_core import ForecastBundle
+        m, n, scale = self._carry
+        prior = (scale if self.delta_sigma is None
+                 else jnp.diagonal(self.sigma_scale_now).reshape(1, self.q))
+        var = (Q.reshape(()) * prior).reshape(self.q)
+        self._carry = (a, n, scale)                  # mean evolves, nothing learnt
+        self._advance_cov(Ft_v, observed=False)      # C_t = R_t
+        self._y_seen.append(f)
+        self._note_missing(np.zeros(self.q, dtype=bool))
+        self._t += 1
+        return ForecastBundle(f, var)
+
+    def _note_missing(self, obs):
+        miss = ~obs
+        self._n_cells_missing += int(miss.sum())
+        if miss.all():
+            self._n_steps_empty += 1
+        elif miss.any():
+            self._n_steps_partial += 1
+        self._gap_run = np.where(miss, self._gap_run + 1, 0)
+        self._gap_max = np.maximum(self._gap_max, self._gap_run)
+
+    def missing_summary(self):
+        """How much of the stream :meth:`fwd_filter` had to fill or skip.
+
+        ``share_missing`` over every (step, series) cell; ``steps_partial``,
+        handled by filling; ``steps_empty``, handled exactly; and
+        ``longest_gap``, per series, in steps. The longest gaps are where the
+        filled series' covariance is most overconfident.
+        """
+        cells = self._t * self.q
+        return {
+            "share_missing": self._n_cells_missing / cells if cells else 0.0,
+            "steps_partial": self._n_steps_partial,
+            "steps_empty": self._n_steps_empty,
+            "longest_gap": self._gap_max.copy(),
+        }
+
+    def predictive(self, x=None):
+        """This member's one-step predictive as ``(loc, scale, chol_sigma)``.
+
+        The pieces :class:`DLMAX.dlm_core.MVForecastBundle` wants, for the
+        observation this model has NOT yet absorbed -- so call it BEFORE
+        :meth:`fwd_filter` for that step. ``loc`` is identical to the ``loc``
+        that ``fwd_filter`` then returns; ``test_predictive_agrees_with_fwd_filter``
+        pins that rather than leaving two expressions to drift.
+
+        ``chol_sigma`` is the lower Cholesky of the member's ``Sigma``:
+
+        * with ``delta_sigma`` set, of the learned discount-Wishart
+          ``sigma_scale_now`` -- the full ``q x q`` estimate;
+        * without it, of ``diag(scale)`` -- the per-series variances are all
+          this model tracks, so the factor is diagonal and a joint score over
+          these members degenerates exactly to the independent per-series one.
+          That is the honest degeneracy, not a silent approximation.
+
+        The predictive belongs to ``D_{t-1}``, so this is the PRIOR scale,
+        matching ``fwd_filter``'s own convention. ``x`` is as for
+        :meth:`fwd_filter`. Like it, this has no horizon.
+        """
+        m, _n, scale = self._carry
+        Ft_v = self._step_design(x)
+        _A, Q = self._step_gain(Ft_v)
+        Ft = Ft_v.reshape(1, self.p)
+        loc = (Ft @ (self.G @ m)).reshape(self.q)
+        Q = Q.reshape(())
+        if self.delta_sigma is None:
+            chol = jnp.diag(jnp.sqrt(scale.reshape(self.q)))
+        else:
+            chol = jnp.linalg.cholesky(self.sigma_scale_now)
+        return loc, Q, chol
+
+    def _streamed_state(self):
+        """``(m_t, C_t)`` after the observations :meth:`fwd_filter` absorbed."""
+        return self._carry[0], self._C_now
+
+    def _origin_state(self):
+        """``(m, C)`` a forecast starts from when no ``state`` is given.
+
+        The streamed state once :meth:`fwd_filter` has run, since that is the
+        model's current position. Otherwise the end of :meth:`scan_filter`
+        over the data, with ``C`` taken at the SAME step as ``m``. A supplied
+        path may be longer than the data (reuse across a rolling origin), and
+        its last ``C`` then belongs to a step the filter never reached.
+        """
+        if self._t > 0:
+            return self._streamed_state()
+        if self._filtered is None:
+            self.scan_filter()
+        m = self._filtered[1]
+        return m[-1], self.cov.C[m.shape[0] - 1]
 
     def scan_filter(self, ys=None, m0=None, V0=None):
         """Advance over the whole series in one compiled scan.
@@ -507,11 +1063,11 @@ class mv_dlm:
         Y = self.data if ys is None else jnp.asarray(ys)
         m0 = self.m0 if m0 is None else jnp.asarray(m0)
         V0 = self.V0 if V0 is None else jnp.atleast_2d(V0)
-        Ft = self.F.T
 
         def step(state, xs):
             m, n, scale = state
-            y, A, Q = xs
+            y, A, Q, Ft = xs
+            Ft = Ft.reshape(1, self.p)
             a = self.G @ m
             error = y - Ft @ a
             m = a + A @ error
@@ -520,7 +1076,7 @@ class mv_dlm:
 
         T = Y.shape[0]
         _, out = scan(step, (m0, 1, V0),
-                      (Y, self.cov.A[:T], self.cov.Q[:T]))
+                      (Y, self.cov.A[:T], self.cov.Q[:T], self._Ft[:T]))
         self._filtered = out[:4]
         if self.delta_sigma is not None:
             # A second pass over the errors the scan already produced, rather
@@ -571,7 +1127,9 @@ class mv_dlm:
                       "B": self.cov.B[:, jnp.newaxis],
                       "sqrtH": self.cov.sqrtH[:-1][:, jnp.newaxis]},
         )[0]                                              # (T, q, p)
-        ts = (self.F.T @ states.swapaxes(1, 2)).squeeze(1)
+        # states is (T, q, p); the observation-scale path is F_t' theta_t, so
+        # the design must be the one in force at t, not the structural F.
+        ts = jnp.einsum("tp,tqp->tq", self._Ft[:states.shape[0]], states)
         return (a, m, n, scale), ts
 
     def smoothed_means(self):
@@ -591,29 +1149,69 @@ class mv_dlm:
 
     # -- forecasting -------------------------------------------------------
 
-    def _forecast_arrays(self, h, state=None):
+    def _forecast_arrays(self, h, state=None, X_future=None):
         """``(a, R, f, var)`` over the horizon. ``var`` is ``F' R_h F``, the
         STATE component only -- see :meth:`forecast` on the two conventions."""
         if state is None:
-            if self._filtered is None:
-                self.scan_filter()
-            state = (self._filtered[1][-1], self.cov.C[-1])
+            state = self._origin_state()
         m, C = state
-        Ft = self.F.T
+        if self.X is None and X_future is not None:
+            raise ValueError(
+                "X_future was supplied but this model has no regressor tail "
+                "(it was built without X), so there is nothing to put it in.")
+        if self.X is not None and X_future is None:
+            raise ValueError(
+                "this model has a regressor tail and forecast() does not know "
+                "its future values. Silently reusing the structural F would "
+                "return finite, plausible numbers computed from the wrong "
+                "design -- the same inconsistency that made the filter wrong "
+                "before F_t was wired in. Supply X_future (h, k) for KNOWN "
+                "regressors, or use forecast_sample() for a VAR, which "
+                "rebuilds the design from its own draws.")
+
         # W is frozen at the origin (W&H p.199): the h-step projection uses one
-        # fixed evolution covariance rather than re-deriving it each step.
+        # fixed evolution covariance rather than re-deriving it each step. Note
+        # it never consults self.cov beyond the origin C_T, which is why a
+        # future design needs no extension of the covariance path.
         W = ((1.0 - self.disc_mtx) / self.disc_mtx) * (self.G @ C @ self.G.T)
 
-        def step(carry, _):
+        if self.X is None:
+            # Left EXACTLY as it was. This path is compared bitwise against the
+            # frozen oracle, so it keeps scanning a dummy and closing over Ft
+            # rather than being unified with the branch below: the two are
+            # mathematically identical but need not FUSE identically.
+            Ft = self.F.T
+
+            def step(carry, _):
+                m, C = carry
+                a = self.G @ m
+                R = self.G @ C @ self.G.T + W
+                return (a, R), (a, R, Ft @ a, Ft @ R @ self.F)
+
+            _, out = scan(step, (m, C), jnp.ones(h))
+            return out
+
+        k = int(self.X.shape[1])
+        Xf = jnp.asarray(X_future, dtype=jnp.float64)
+        if Xf.ndim != 2 or Xf.shape != (h, k):
+            raise ValueError(
+                f"X_future must be ({h}, {k}) to match the horizon and the "
+                f"regressor tail; got {Xf.shape}")
+        # design_path again, so the projection and the filter cannot disagree
+        # about what F_t means.
+        Fh = design_path(self.F, h, self.p, Xf)
+
+        def step_x(carry, Fj):
             m, C = carry
+            Fj = Fj.reshape(1, self.p)
             a = self.G @ m
             R = self.G @ C @ self.G.T + W
-            return (a, R), (a, R, Ft @ a, Ft @ R @ self.F)
+            return (a, R), (a, R, Fj @ a, Fj @ R @ Fj.T)
 
-        _, out = scan(step, (m, C), jnp.ones(h))
+        _, out = scan(step_x, (m, C), Fh)
         return out
 
-    def forecast(self, h, state=None):
+    def forecast(self, h, state=None, X_future=None):
         """``h``-step predictive from the held state.
 
         Returns
@@ -621,6 +1219,21 @@ class mv_dlm:
         ForecastBundle
             ``loc`` ``(h, q)`` and ``var`` ``(h, q)``, **scale-free**: the
             predictive is ``N(loc, var_h Sigma)``.
+
+        Parameters
+        ----------
+        X_future : array ``(h, k)``, optional
+            Future values of the regressor tail, for a model built with ``X``.
+            Required for such a model and refused for one without: the
+            projection needs ``F_{t+j} = [F_structural ; x_{t+j}]`` and cannot
+            invent it. A VAR's future design is endogenous, so there is nothing
+            to supply -- use :meth:`forecast_sample`, which rebuilds the design
+            from its own draws.
+
+            A tail carrying BOTH lags and exogenous regressors is not supported
+            here: part of its future design is known and part is not, so it
+            needs a per-column split of the tail that is not currently
+            declared anywhere.
 
         Notes
         -----
@@ -632,13 +1245,14 @@ class mv_dlm:
         predictive, that one is the state component.
         """
         from DLMAX.dlm_core import ForecastBundle
-        _a, _R, f, var = self._forecast_arrays(h, state)
+        _a, _R, f, var = self._forecast_arrays(h, state, X_future)
         loc = jnp.asarray(f).reshape(h, self.q)
         v = (1.0 + jnp.asarray(var).reshape(h, 1))
         return ForecastBundle(loc, jnp.broadcast_to(v, (h, self.q)))
 
     def forecast_sample(self, h, sigma_tril, key, n_lags, n_draws=1,
-                        seed_lags=None, state=None):
+                        seed_lags=None, state=None, return_means=False, W=None,
+                        return_stationary=False, stationarity_eps=AR_STATIONARITY_EPS):
         """Simulate the VAR forward from the held state. ``(n_draws, h, q)``.
 
         The counterpart of :meth:`backward_sample`, which samples the past.
@@ -686,7 +1300,10 @@ class mv_dlm:
         * ``W`` is frozen at the origin, ``((1-Delta)/Delta) (G C_T G')``. Once
           ``Theta`` is drawn rather than tracked there is no ``C_{t+k}`` to
           derive it from; this is the W&H p.199 convention and what
-          :meth:`forecast` already does.
+          :meth:`forecast` already does. A caller whose evolution is not a
+          discount -- a ``W`` that is specified directly, as in
+          ``R_t = G C_{t-1} G' + W`` -- passes it as ``W``, and it is likewise
+          held fixed over the horizon.
         * The observation variance is ``Sigma`` exactly. The ``Q_t`` inflation
           exists to carry uncertainty in ``Theta``; simulation carries it by
           drawing, so applying both would double-count.
@@ -704,9 +1321,64 @@ class mv_dlm:
         n_draws : int
         seed_lags : array ``(n_lags, q)``, optional
             Most-recent-first, so row 0 is ``y_T``. Defaults to the tail of the
+            streamed observations once :meth:`fwd_filter` has run, else of the
             data. This is DLMAX's ``format_seed_lag_yts`` convention: the first
             forecast horizon's lag is ``y_T``.
         state : ``(m_T, C_T)``, optional
+        return_means : bool
+            Also return each path's CONDITIONAL mean at every step,
+            ``Theta'_{t+k} F_{t+k}`` -- the mean of ``y_{t+k}`` given that
+            path's coefficients and its own earlier draws, before the
+            observation noise is added.
+        W : array ``(p, p)``, optional
+            The scale-free evolution covariance, ``Theta_{t+k} ~ N(G
+            Theta_{t+k-1}, W (x) Sigma)``, used at every step in place of the
+            discount-derived ``((1-Delta)/Delta) (G C_T G')``. Must be
+            symmetric positive semi-definite; it is rooted with the same
+            eigen-decomposition as the default.
+        return_stationary : bool
+            Also return, per path, whether its VAR was stationary at EVERY
+            simulated step: the companion spectral radius of each step's
+            ``Theta`` (bounded above by :func:`_spectral_radius_bound`) below
+            ``1 - stationarity_eps``. The draws and means are unchanged by
+            asking. The caller rejects the flagged paths.
+        stationarity_eps : float
+            Margin inside the unit circle; the univariate AR guard's
+            ``AR_STATIONARITY_EPS`` by default.
+
+        Why a flag
+        ----------
+        Coefficients drawn from ``C (x) Sigma`` -- with ``Sigma`` itself drawn,
+        and heavy-tailed -- are occasionally explosive, and an explosive path
+        iterated eight steps reaches thousands of standard deviations; a
+        handful make the mean of the draws meaningless. Keeping only paths that
+        are stationary throughout gives the predictive under the posterior
+        truncated to the stationary region, the standard treatment. Rejection
+        depends on each path's coefficients alone, never its outcomes, so a
+        surviving path's ``y_{t+k}`` is still exactly ``N(mean_i, Sigma_i)``
+        and the mixture density over survivors stays exact. The flag is
+        returned rather than acted on here: rejecting inside a compiled scan
+        would need a retry loop, and oversampling then subsampling outside it
+        does not.
+
+        Returns
+        -------
+        ``draws`` ``(n_draws, h, q)``; with ``return_means``, also ``means``
+        ``(n_draws, h, q)``; with ``return_stationary``, also a boolean
+        ``(n_draws,)``. Returned as a tuple in that order whenever more than
+        the draws are asked for.
+
+        Why the means
+        -------------
+        Given its path, ``y_{t+k}`` is exactly ``N(mean_i, Sigma_i)``, so the
+        predictive DENSITY is the mixture ``(1/N) sum_i N(y; mean_i, Sigma_i)``
+        (with ``Sigma_i = L L'`` for this call's ``sigma_tril``). Evaluating
+        that is the proper log score. Any density built from the draws alone
+        -- a moment-matched Gaussian, a kernel estimate -- has nothing to say
+        beyond the last draw, and those tails are where forecasts are told
+        apart: a 2020Q2-sized outcome lies outside thousands of draws, yet
+        every mixture component still gives it a finite, model-based density.
+        The draws returned are unchanged by asking for the means.
         """
         from DLMAX.smoother import _sym_sqrt
 
@@ -720,19 +1392,36 @@ class mv_dlm:
                 "carries every series' lags, so the tail is n_lags * q.")
 
         if state is None:
-            if self._filtered is None:
-                self.scan_filter()
-            state = (self._filtered[1][-1], self.cov.C[-1])
+            state = self._origin_state()
         m_T, C_T = state
-        W = ((1.0 - self.disc_mtx) / self.disc_mtx) * (self.G @ C_T @ self.G.T)
+        if W is None:
+            W = ((1.0 - self.disc_mtx) / self.disc_mtx) * (self.G @ C_T @ self.G.T)
+        else:
+            W = jnp.asarray(W, dtype=jnp.float64)
+            if W.shape != (self.p, self.p):
+                raise ValueError(
+                    f"W must be ({self.p}, {self.p}), the state's evolution "
+                    f"covariance; got {W.shape}. One W serves the whole horizon.")
         rootC = _sym_sqrt(jnp.asarray(C_T)[jnp.newaxis])[0][0]
         rootW = _sym_sqrt(jnp.asarray(W)[jnp.newaxis])[0][0]
 
         if seed_lags is None:
-            seed_lags = self.data[-int(n_lags):][::-1]      # most-recent-first
+            # The tail of whatever the origin state was filtered on: the
+            # streamed observations once fwd_filter has run, else the data.
+            if self._t > 0:
+                if len(self._y_seen) < int(n_lags):
+                    raise ValueError(
+                        f"only {len(self._y_seen)} observations have been "
+                        f"streamed, fewer than n_lags={n_lags}; pass seed_lags")
+                seed_lags = jnp.stack(self._y_seen[-int(n_lags):])[::-1]
+            else:
+                seed_lags = self.data[-int(n_lags):][::-1]  # most-recent-first
         seed = jnp.asarray(seed_lags).reshape(int(n_lags), self.q)
 
         F_struct = self.F.reshape(self.p)[:p_struct]
+        def stationary(th):
+            return _is_stationary(th, p_struct, int(n_lags), self.q,
+                                  stationarity_eps)
 
         def one_draw(key_d):
             k0, k_path = random.split(key_d)
@@ -749,12 +1438,15 @@ class mv_dlm:
                 y = mean + L @ random.normal(k_obs, (self.q,), dtype=mean.dtype)
                 # y_{t+k} becomes lag 1 for the next step; the oldest drops.
                 lags = jnp.concatenate([y[jnp.newaxis], lags[:-1]], axis=0)
-                return (theta, lags), y
+                ok = stationary(theta) if return_stationary else True
+                return (theta, lags), (y, mean, ok)
 
-            _, ys = scan(step, (theta, seed), random.split(k_path, h))
-            return ys                                       # (h, q)
+            _, (ys, means, oks) = scan(step, (theta, seed), random.split(k_path, h))
+            return ys, means, jnp.all(oks)                  # (h, q), (h, q), ()
 
-        return vmap(one_draw)(random.split(key, n_draws))    # (n_draws, h, q)
+        ys, means, ok = vmap(one_draw)(random.split(key, n_draws))
+        out = (ys,) + ((means,) if return_means else ()) + ((ok,) if return_stationary else ())
+        return out if len(out) > 1 else ys                  # (n_draws, h, q)
 
     def params(self):
         """The flat, all-array parameter dict the functional shims consume.
@@ -917,9 +1609,85 @@ def dlm_forecast(args, h):
     return out
 
 
-__all__ = ["mv_dlm", "CovariancePath", "dlm_params", "dlm_forward",
+__all__ = ["mv_dlm", "var_design", "CovariancePath", "dlm_params", "dlm_forward",
            "dlm_back_sample", "dlm_forecast", "congruence",
            "component_discount_matrix", "seasonal_prior"]
+
+
+def mv_forecast_bundle(models):
+    """Stack several :class:`mv_dlm` members into an ``MVForecastBundle``.
+
+    The bridge between this model and
+    :func:`DLMAX.dlm_core.MVLogScore`: the members compete, the joint
+    cross-series density scores them, and the existing two-level Allocator
+    turns that into weights. Each member supplies its OWN ``Sigma_m`` -- a
+    fast-discount member tracks harder, leaves smaller residuals and learns a
+    tighter one, and ``log|Sigma_m|`` is what charges it for that.
+
+    Every member must be at the same step and carry the same ``q``; a member
+    one step ahead of the others would be scored against an observation it has
+    already seen, which is not something to discover from a shape error later.
+    """
+    models = list(models)
+    if not models:
+        raise ValueError("mv_forecast_bundle needs at least one member")
+    q = {m.q for m in models}
+    if len(q) != 1:
+        raise ValueError(f"members disagree on the number of series: {sorted(q)}")
+    steps = {int(m._t) for m in models}
+    if len(steps) != 1:
+        raise ValueError(
+            f"members are at different steps ({sorted(steps)}); they would be "
+            "scored against different observations")
+    loc, scale, chol = zip(*(m.predictive() for m in models))
+    return MVForecastBundle(loc=jnp.stack(loc), scale=jnp.stack(scale),
+                            chol_sigma=jnp.stack(chol))
+
+
+def _spectral_radius_bound(A, squarings=12):
+    """An upper bound on the spectral radius of ``A``, by repeated squaring.
+
+    ``rho(A) <= ||A^m||^(1/m)`` for any norm, and the bound tightens to
+    ``rho`` as ``m`` grows (Gelfand). With ``m = 2^squarings`` it needs only
+    ``squarings`` matrix products; each iterate is renormalised and the scale
+    kept in logs, so ``A^4096`` neither overflows nor underflows. Measured on
+    random VAR companions it overstates ``rho`` by at most 0.034% at n = 12
+    and 0.06% at n = 100 with the default 12.
+    """
+    tiny = jnp.finfo(A.dtype).tiny
+    M, logs = A, jnp.zeros((), A.dtype)
+    for _ in range(int(squarings)):
+        nrm = jnp.maximum(jnp.linalg.norm(M), tiny)
+        M = M / nrm
+        logs = 2.0 * (logs + jnp.log(nrm))
+        M = M @ M
+    nrm = jnp.maximum(jnp.linalg.norm(M), tiny)
+    return jnp.exp((jnp.log(nrm) + logs) / (2.0 ** int(squarings)))
+
+
+def _is_stationary(theta, p_struct, n_lags, q, eps=AR_STATIONARITY_EPS):
+    """Is a VAR coefficient draw stationary, with margin ``eps``?
+
+    ``theta`` is ``(p, q)``: ``p_struct`` structural rows (the intercept), then
+    the lag block, lag-major as :func:`var_design` lays it out, so equation
+    ``i``'s coefficient on lag ``r`` of series ``j`` is
+    ``theta[p_struct + (r-1) q + j, i]`` and ``B_r = theta[block r].T``. True
+    when the companion's spectral radius, bounded above by
+    :func:`_spectral_radius_bound`, is below ``1 - eps``.
+
+    A bound rather than the exact radius because this runs per draw per
+    simulated step: an eigendecomposition is O(n^3) per call, CPU-only in JAX,
+    and ~14 us even at n = 12 -- untenable for a 25-variable VAR (n = 100).
+    The bound is matrix products only and overstates the radius by at most
+    ~0.06% at n = 100, so a draw within that sliver of ``1 - eps`` is counted
+    explosive and no explosive draw is missed.
+    """
+    L = int(n_lags)
+    B = jnp.swapaxes(theta[p_struct:].reshape(L, q, q), 1, 2)   # B[r] = (q, q)
+    top = jnp.concatenate(list(B), axis=1)                      # (q, L q)
+    comp = jnp.concatenate(
+        [top, jnp.eye((L - 1) * q, L * q, dtype=theta.dtype)], axis=0)
+    return _spectral_radius_bound(comp) < 1.0 - eps
 
 
 def _matrix_normal(key, mean, root_left, root_right):

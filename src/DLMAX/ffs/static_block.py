@@ -78,6 +78,8 @@ class StaticBlock:
         self._mi = None          # model -> class indicator
         self._weights = None     # latest (M, q) DMA weights
         self._t = 0              # observations absorbed
+        self._n_lags = 0         # AR tail width (0: none); set with the universe
+        self._lags = None        # (q, n_lags) own-lag buffer, most-recent-first
 
     @classmethod
     def from_multi(cls, multi, model_desc, *, warmup: int = 0,
@@ -226,6 +228,24 @@ class StaticBlock:
         self._dma_step = self._dma.prepared_step()
         self._t = 0
 
+        # A regression tail in the universe. An AR tail takes its regressors
+        # from the y stream, so the block supplies them itself: `_lags` holds
+        # [y_{t-1}, ..., y_{t-n}] per series for the step about to be taken,
+        # zero before the sample starts -- format_lags' convention, so the
+        # stream filters what the CV scan filters. Without this the tail saw a
+        # zero design at every step and contributed nothing, while occupying
+        # state, and forecast() dropped it too.
+        n_reg = int(getattr(self._multi, "n_regressors", 0) or 0)
+        if n_reg and bool(getattr(self._multi, "exog_regressors", False)):
+            raise ValueError(
+                f"this universe has an EXOGENOUS regression tail "
+                f"(n_regressors={n_reg}), which the static block's streaming "
+                "face cannot drive: it has no way to receive the design, so "
+                "the tail would filter against a zero F row at every step. "
+                "Use a GridBlock, whose cells carry Regressors.")
+        self._n_lags = n_reg
+        self._lags = np.zeros((self.q, n_reg))
+
     def fwd_filter(self, yt, return_trace=False, regressors=None):
         """Advance one observation ``yt`` ``(q,)`` across every packed model.
 
@@ -253,7 +273,16 @@ class StaticBlock:
         # would filter the warmup window untreated and diverge from the batch
         # path over exactly those observations.
         warm = 1.0 if self._t < int(self.warmup or 0) else 0.0
-        f, q = self._multi.fwd_filter(y, warmup_flag=warm)     # (nm, q) each
+        if self._n_lags:
+            f, q = self._multi.fwd_filter(
+                y, regressors=jnp.asarray(self._lags), warmup_flag=warm)
+            # y_t becomes lag 1 for the next step; the oldest drops. After this
+            # the buffer is [y_t, ..., y_{t-n+1}], which is also the seed an
+            # iterated forecast from here needs.
+            self._lags = np.concatenate(
+                [np.asarray(y, dtype=float)[:, None], self._lags[:, :-1]], axis=1)
+        else:
+            f, q = self._multi.fwd_filter(y, warmup_flag=warm)  # (nm, q) each
         self._dma_state, w = self._dma_step(
             self._dma_state, ForecastBundle(f[..., None], q[..., None]), y)
         self._weights = np.asarray(w[:, :, 0])                 # (M, q)
@@ -303,7 +332,14 @@ class StaticBlock:
                 f"{self.h_template}: the packed universe precomputes its h-step "
                 f"template when it is built, so the horizon is fixed then. "
                 f"Construct with StaticBlock(..., h_template={int(h)}).")
-        bundle = self._multi.forecast(h)
+        if self._n_lags:
+            # Iterated expectations: the future lags are themselves forecasts.
+            # The plain forecast() would hold the tail's design fixed, i.e.
+            # drop the AR terms. forecast_iterated also applies the AR
+            # stationarity guard.
+            bundle = self._multi.forecast_iterated(h, seed_lags=self._lags)
+        else:
+            bundle = self._multi.forecast(h)
         f_h = np.asarray(bundle.loc)                           # (M, q, h)
         q_h = np.asarray(bundle.var)
         nu = np.asarray(self._multi.dlm_state["nu"]).reshape(self._nm, self.q)

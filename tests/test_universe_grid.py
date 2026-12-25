@@ -35,7 +35,7 @@ def _wide(T=44, seed=1):
 
 def _mk(path):
     AutoFFSUniverse.create(path, season_length=PERIOD, grid_period=PERIOD,
-                           grid_warmup=WARMUP)
+                           grid_warmup=WARMUP, diff_ar=False)   # single-block wing
     return AutoFFSUniverse.open(path)
 
 
@@ -156,7 +156,7 @@ def test_grid_capacity_padding(tmp_path):
     def run(mbs):
         p = str(tmp_path / f"u{mbs}")
         AutoFFSUniverse.create(p, season_length=PERIOD, grid_period=PERIOD,
-                               grid_warmup=WARMUP, max_batch_size=mbs)
+                               grid_warmup=WARMUP, max_batch_size=mbs, diff_ar=False)
         u = AutoFFSUniverse.open(p)
         u.fit(wide[["A", "B"]], freq="MS")
         for tt in range(30, 36):

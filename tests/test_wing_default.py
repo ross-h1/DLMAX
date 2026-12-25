@@ -61,7 +61,10 @@ def test_default_is_the_published_wing_spec():
     explicit = AutoFFS(blocks=[grid], season_length=PERIOD, dma_pdr=0.9,
                        dma_mdr=0.9, learn_dma=True).cross_validation(
         df, warmup_steps=WARMUP, **kw)
-    default = AutoFFS(season_length=PERIOD, warmup=WARMUP).cross_validation(df, **kw)
+    # diff_ar=False: the published single-block wing. The default adds the
+    # differenced-AR block (pinned in tests/test_diff_ar.py).
+    default = AutoFFS(season_length=PERIOD, warmup=WARMUP,
+                      diff_ar=False).cross_validation(df, **kw)
 
     k = ["unique_id", "ds"]
     a = explicit.sort_values(k).reset_index(drop=True)
@@ -109,7 +112,7 @@ def test_autoffs_has_both_arms():
     """``AutoFFS`` forecasts forward as well as cross-validating.
 
     Both arms are present on one class: ``cross_validation`` for rolling-origin
-    backtests, and ``fit``/``update``/``predict`` for forecasting forward. The
+    backtests, and ``fit``/``update``/``forecast`` for forecasting forward. The
     forward arm agrees with ``AutoFFSUniverse`` bitwise; see
     ``tests/test_autoffs_forecast_face.py``.
 
@@ -118,7 +121,7 @@ def test_autoffs_has_both_arms():
     routes to it (a ragged panel, an unknown series) raise and name it.
     """
     m = AutoFFS(season_length=PERIOD, warmup=WARMUP)
-    for name in ("fit", "update", "predict", "forecast", "cross_validation"):
+    for name in ("fit", "update", "forecast", "cross_validation"):
         assert callable(getattr(m, name))
     assert m.is_fitted is False
 
@@ -164,6 +167,7 @@ def test_exog_with_grid_mode_fails_with_the_fix_in_the_message(tmp_path):
     have to discover it elsewhere.
     """
     uni = AutoFFSUniverse(str(tmp_path / "u"), season_length=7, warmup=14,
+                          diff_ar=False,
                           exog_provider=lambda ids, ds: np.zeros((len(ds), len(ids))))
     with pytest.raises(ValueError, match="no regression tail") as ei:
         uni.fit(_panel(), freq="MS")

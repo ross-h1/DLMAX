@@ -241,14 +241,17 @@ def test_a_shorter_cov_path_is_refused(oracle):
         _model(oracle, cov_path=short)
 
 
-def test_fwd_filter_past_the_path_is_refused(oracle):
-    """The path is built for a fixed T; stepping past it would silently reuse
-    the last A and Q."""
+def test_fwd_filter_runs_past_the_path(oracle):
+    """The path is built for a fixed T, but the streaming face carries the
+    covariance itself, so it does not stop there. It used to refuse; silently
+    reusing the last A and Q would have been worse. The values past the path
+    are pinned in test_mvdlm_streaming.py."""
     m = _model(oracle)
     for y in oracle["in_Y"]:
         m.fwd_filter(y)
-    with pytest.raises(ValueError, match="past the covariance path"):
-        m.fwd_filter(oracle["in_Y"][0])
+    out = m.fwd_filter(oracle["in_Y"][0])
+    assert np.all(np.isfinite(np.asarray(out.loc)))
+    assert m._t == m.T + 1
 
 
 # --------------------------------------------------------------------------

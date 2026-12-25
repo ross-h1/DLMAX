@@ -37,7 +37,7 @@ from jax.tree_util import Partial
 
 from ..dlm_core import (
     AllocatorState, ForecastBundle, IdentityAggregator, LogScore,
-                        iterated_obs_forecast,
+                        iterated_obs_forecast, _regressor_var_prop,
                         PowerLawUpdate, allocator_step, dlm_uv_fcast_H,
                         dlm_uv_fwd_qr_step, finite_inv, init_alloc_state, var_scale_fn)
 
@@ -85,6 +85,7 @@ ADAPT_GUARD_DEFAULT = 0.5
 WING_DISC_PRIOR = (3.0, 1.0, 5.0, 1.0)   # N(3,1) on level/trend δ, N(5,1) on var β
 WING_SEASONAL_PRIOR = 4.0                # N(4,1) on the seasonal Fourier blocks
 WING_LEARN_DMA = True                    # SGDDMA: learn the forgetting rates online
+WING_DIFF_AR = True                      # + the differenced-AR block (ffs.diff_ar)
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,17 @@ class GridModel:
     #: gets its own block, so its discount is learned on the same footing as
     #: level / seasonal (``AR(disc_rate=Wing(...))``). Used by ``_clip_box``.
     regression_mask: jnp.ndarray = None
+    #: An AR tail's lags as an ascending tuple when they are SPARSE
+    #: (``AR(lags=[7])``): the tail's ``n_regs`` coefficients sit on these lags
+    #: and the lag history is ``max(ar_lags)`` deep. ``None`` -> the contiguous
+    #: ``1..n_regs`` (bit-exact default).
+    ar_lags: tuple = None
+
+    @property
+    def ar_depth(self) -> int:
+        """Depth of the lag history an AR tail reads: ``max(ar_lags)``, or
+        ``n_regs`` for contiguous lags."""
+        return int(self.ar_lags[-1]) if self.ar_lags else int(self.n_regs)
 
     @property
     def n_params(self) -> int:
@@ -159,6 +171,15 @@ def _F_at(model: GridModel, x):
         return model.F
     o = model.reg_offset
     return model.F.at[o:o + model.n_regs].set(jnp.asarray(x))
+
+
+def select_lags(design, ar_lags):
+    """Keep the columns of a dense ``(..., depth)`` lag design (slot ``j`` =
+    lag ``j+1``) that carry a coefficient: ``ar_lags`` ascending, or ``None``
+    for all of them (returned unchanged)."""
+    if ar_lags is None:
+        return design
+    return design[..., _np.asarray(ar_lags) - 1]
 
 
 def lag_design(ys, order: int, history=None):
@@ -377,14 +398,29 @@ def _clip_box(model, clip=None):
     return lo, hi
 
 
-def forecast_origin(model: GridModel, state, theta, h: int, xh=None,
-                    seed_lags=None):
-    """h-step RAW predictive ``(loc (h,), q (h,), nu ())`` for ONE worker from its filter
-    state and discount vector ``θ`` (level/seasonal δ + β), via
-    :func:`~DLMAX.dlm_core.dlm_uv_fcast_H`. Returns the Student-t scale² ``q`` and DOF
-    ``nu`` un-scaled — the DMA combination (DLMAX's ``_combined_predictive_sd``, the same
-    Vincent/quantile average AutoFFS uses) applies the variance-matched factor, so the grid
-    is combined identically to AutoFFS and only the DISCOUNT mechanism differs."""
+def origin_state(model: GridModel, state, theta):
+    """One worker's forecast-origin state, as plain arrays.
+
+    Everything :func:`forecast_from_state` needs, and nothing it would have to
+    re-derive. That is the point: the effective discount is built HERE exactly
+    as the forecast uses it -- the wingman's ``theta``, spread over the states
+    by ``state_to_block``, then the ``adapt_guard`` info-envelope, then the
+    ``damped`` correction -- so a caller holding this dict cannot get it
+    subtly wrong.
+
+    Keys, for a ``K``-state worker:
+
+    * ``m`` ``(K,)``, ``C`` ``(K, K)``: the filtered state mean and covariance.
+      ``C = Z'Z`` is on the OBSERVATION scale (it includes ``s``), as the grid
+      carries it; it is not the scale-free ``C*``.
+    * ``s``, ``nu``: the observation-variance estimate and its degrees of
+      freedom (the predictive is Student-t with ``nu`` dof).
+    * ``disc`` ``(K,)``: the EFFECTIVE per-state discount ``delta``;
+      ``beta``: the variance discount.
+    * ``F`` ``(K,)``, ``G`` ``(K, K)``, ``mc`` ``(K,)``, ``var_power``: the
+      geometry. A regression tail's ``F`` entries are zero here and are filled
+      per horizon from ``xh``.
+    """
     nb = model.n_blocks
     dstate = theta[:nb][model.state_to_block]
     if model.adapt_guard is not None:                     # info-envelope covariance guard
@@ -393,22 +429,61 @@ def forecast_origin(model: GridModel, state, theta, h: int, xh=None,
         dstate = dstate + (1.0 - dstate) * jnp.exp(-model.adapt_guard * info)
     if model.damped is not None:
         dstate = dstate * model.damped                    # effective disc = θ·δ²
-    disc = (1.0 - dstate) / dstate
-    beta = theta[nb]
-    k = model.F.shape[0]
+    return {"m": state["m"], "C": state["Z"].T @ state["Z"],
+            "s": state["s"], "nu": state["nu"],
+            "disc": dstate, "beta": theta[nb],
+            "F": model.F, "G": model.G, "mc": model.mc,
+            "var_power": jnp.asarray(model.var_power)}
+
+
+def forecast_from_state(st, h: int, xh=None, seed_lags=None, xh_var=None, *,
+                        n_regs: int = 0, reg_offset: int = 0, ar_lags=None):
+    """h-step RAW predictive ``(loc (h,), q (h,), nu ())`` for ONE worker, from
+    its :func:`origin_state`.
+
+    A pure function of arrays, public so that a caller can ``vmap`` it -- over
+    scenarios of ``xh``, say -- and get exactly what the grid's own forecast
+    gets, because :func:`forecast_origin` is this function applied to
+    :func:`origin_state`. ``n_regs`` and ``reg_offset`` are the regression
+    tail's geometry (``GridBlock.origin_state`` returns them); they are static
+    Python ints, so keep them out of anything being vmapped.
+
+    Via :func:`~DLMAX.dlm_core.dlm_uv_fcast_H`: the state is propagated with
+    the evolution covariance frozen at the origin, ``W = B C B - C`` with
+    ``B = diag(1/sqrt(delta))``, and ``q_j = s_j + max(F_j' R_j F_j, 0)``.
+    Returns the Student-t scale² ``q`` and DOF ``nu`` un-scaled. The DMA
+    combination applies the variance-matched factor, so a DMA'd ``sd`` is
+    ``sum_m w_m sqrt(q_m nu_m / (nu_m - 2))`` (see ``_t_vincent_sd``).
+
+    ``xh`` ``(h, n_regs)`` fills an EXOGENOUS tail's future rows;
+    ``seed_lags`` ``(n_regs,)`` drives an AUTOREGRESSIVE tail through iterated
+    expectations instead. ``xh_var`` ``(h, n_regs)`` is the future exogenous
+    rows' own forecast variance, for a STOCHASTIC regressor; ``None`` treats
+    ``xh`` as known. It adds the shared
+    :func:`~DLMAX.dlm_core._regressor_var_prop` term,
+    ``sum_k (E[phi_k]^2 + Var(phi_k)) Var(x_k)``, to each horizon's ``q`` --
+    the same term ``multi_model_dlm.forecast_exog`` and ``uv_dlm.forecast``
+    apply. The ``E[x]^2 Var(phi)`` part is already in ``F' R F``, evaluated at
+    ``xh``. That term treats the regressors as independent and uses only the
+    diagonal of ``R``; for correlated regressors, vmap over scenarios of
+    ``xh`` instead."""
+    disc = (1.0 - st["disc"]) / st["disc"]
+    beta = st["beta"]
+    F, G = st["F"], st["G"]
+    k = F.shape[0]
     Gp, GH = jnp.eye(k), []
     for _ in range(h):
-        Gp = model.G @ Gp
+        Gp = G @ Gp
         GH.append(Gp)
-    FH = jnp.tile(model.F, (h, 1))
-    if xh is not None and model.n_regs:
-        o = model.reg_offset                       # (h, n_regs) future exog rows
-        FH = FH.at[:, o:o + model.n_regs].set(jnp.asarray(xh))
+    FH = jnp.tile(F, (h, 1))
+    if xh is not None and n_regs:
+        o = reg_offset                             # (h, n_regs) future exog rows
+        FH = FH.at[:, o:o + n_regs].set(jnp.asarray(xh))
     DH = {"GH": jnp.stack(GH), "FH": FH}
-    out = dlm_uv_fcast_H(disc, beta, jnp.asarray(model.var_power), model.mc,
-                         {"m": state["m"], "C": state["Z"].T @ state["Z"],
-                          "nu": state["nu"], "s": state["s"]}, DH)
-    if seed_lags is not None and model.n_regs:
+    out = dlm_uv_fcast_H(disc, beta, st["var_power"], st["mc"],
+                         {"m": st["m"], "C": st["C"],
+                          "nu": st["nu"], "s": st["s"]}, DH)
+    if seed_lags is not None and n_regs:
         # AUTOREGRESSIVE tail: F at horizon j carries forecasts made below it, so
         # FH cannot express it. The STATE propagation is unaffected (G is
         # block-diagonal and the coefficient block is the identity), so aH/RH are
@@ -416,16 +491,40 @@ def forecast_origin(model: GridModel, state, theta, h: int, xh=None,
         # West & Harrison's iterated expectations. n_reg=0 reduces this EXACTLY
         # to the f/q above, so it is a strict generalisation of the static path.
         f_h, q_h = iterated_obs_forecast(
-            out["m"], out["C"], state["s"], beta,
-            jnp.asarray(model.var_power), model.mc, model.F, int(model.n_regs),
-            jnp.asarray(seed_lags))
+            out["m"], out["C"], st["s"], beta,
+            st["var_power"], st["mc"], F, int(n_regs),
+            jnp.asarray(seed_lags),
+            lag_idx=None if ar_lags is None else tuple(int(L) - 1 for L in ar_lags))
         return f_h, q_h, out["nu"][0]
-    return out["f"], out["q"], out["nu"][0]     # nu is const over h → scalar
+    q_out = out["q"]
+    if xh_var is not None and n_regs:
+        o, n = reg_offset, n_regs
+        prop = vmap(lambda a_j, R_j, v_j: _regressor_var_prop(
+            a_j[o:o + n], jnp.diagonal(R_j)[o:o + n], v_j))(
+            out["m"], out["C"], jnp.asarray(xh_var))
+        q_out = q_out + prop
+    return out["f"], q_out, out["nu"][0]     # nu is const over h → scalar
+
+
+def forecast_origin(model: GridModel, state, theta, h: int, xh=None,
+                    seed_lags=None, xh_var=None):
+    """h-step RAW predictive ``(loc (h,), q (h,), nu ())`` for ONE worker from its
+    filter state and discount vector ``θ`` (level/seasonal δ + β).
+
+    :func:`forecast_from_state` applied to :func:`origin_state` -- the split
+    that lets a caller reproduce the grid's forecast from the state accessor
+    (``GridBlock.origin_state``) by construction rather than by matching it.
+    See :func:`forecast_from_state` for the arguments and the conventions."""
+    return forecast_from_state(origin_state(model, state, theta), h, xh,
+                               seed_lags, xh_var, n_regs=int(model.n_regs),
+                               reg_offset=int(model.reg_offset),
+                               ar_lags=model.ar_lags)
 
 
 def _wing_step(carry, y, wrm, x=None, *, model, offsets, lo, hi, use_ls, mi, upd,
                lr_level, lr_worker, b1, b2, disc_prior=None, couple_sd=None,
-               seasonal_prior=None, regression_prior=None):
+               seasonal_prior=None, regression_prior=None,
+               lr_decay=None, lr_floor=0.0):
     """One online RTRL step of a 3-wingman cell — the streaming core shared by
     :func:`run_cell` (grid) and the builder's ``Wing`` path (``uv_dlm``).
 
@@ -548,13 +647,33 @@ def _wing_step(carry, y, wrm, x=None, *, model, offsets, lo, hi, use_ls, mi, upd
                  if disc_prior is not None else 0.0)
         glogit = glogit.at[:, 1].add(cg * (couple_b1 - dp_b1))
 
-    step_l, lm_u, lv_u = _adam(glogit[:, 0], lm, lv, tb, lr_level, b1, b2)   # (3,)
+    # Optional DECAYING step size: ``lr_t = max(lr / (1 + t/lr_decay), lr_floor)``.
+    # ``tb`` counts POST-WARMUP learning steps (it is ``act``-gated), so the schedule
+    # runs on the learner's own clock rather than the series index.
+    #
+    # WHY. A constant step cannot converge — it fluctuates around the optimum
+    # indefinitely — whereas a 1/t decay satisfies the Robbins–Monro conditions. The
+    # FLOOR matters as much: pure 1/t cannot track genuine late change, so the rate
+    # decays to a floor rather than to zero. Measured on the one M4H cell that
+    # diverges (T36 / T.95S-A slow wingman, an oscillatory instability that begins at
+    # ~345 post-warmup steps): the constant rate drives the period-24 seasonal
+    # discount DOWN to 0.56 and q to 3.1e30, while ``lr_decay=200`` holds it at 0.93
+    # and q at 2.25e8 — the value the fifteen healthy families carry.
+    #
+    # ``None`` = constant rate, the bit-exact path.
+    lr_l, lr_w = lr_level, lr_worker
+    if lr_decay is not None:
+        _sc = 1.0 / (1.0 + tb / lr_decay)
+        lr_l = jnp.maximum(lr_level * _sc, lr_floor)
+        lr_w = jnp.maximum(lr_worker * _sc, lr_floor)
+
+    step_l, lm_u, lv_u = _adam(glogit[:, 0], lm, lv, tb, lr_l, b1, b2)   # (3,)
     pos = lvl - step_l                                    # tentative wing positions (3,)
     c_new = jnp.sum(w_new * pos)                          # DMA-weighted position = centre
     c_n = jnp.where(act, jnp.clip(c_new, lo[0], hi[0]), c)
     lm_n = jnp.where(act, lm_u, lm); lv_n = jnp.where(act, lv_u, lv)
 
-    step_w, wm_u, wv_u = _adam(glogit, wm, wv, tb, lr_worker, b1, b2)
+    step_w, wm_u, wv_u = _adam(glogit, wm, wv, tb, lr_w, b1, b2)
     wth_stepped = jnp.clip(wth - step_w, lo[None, :], hi[None, :])
     wth_n = jnp.where(act, wth.at[:, 1:].set(wth_stepped[:, 1:]), wth)
     wm_n = jnp.where(act, wm_u, wm); wv_n = jnp.where(act, wv_u, wv)
@@ -570,7 +689,8 @@ def run_cell(model: GridModel, init_state, ys, *, offset: float = 1.0,
              dma_c=DMA_C, adam_betas=(0.9, 0.99), h: int = 0, cutoffs=None,
              additive_logscore: bool = False, disc_prior=None, couple_sd=None,
              seasonal_prior=None, regression_prior=None, xs=None, xh=None,
-             seed_lags=None, clip=None, disc_init=None):
+             seed_lags=None, clip=None, disc_init=None,
+             lr_decay=None, lr_floor=0.0):
     """Online 3-wingman cell on ONE series (the movable-grid unit).
 
     ``xs`` ``(T, n_regs)`` supplies the regression tail's row at each step, and
@@ -630,7 +750,13 @@ def run_cell(model: GridModel, init_state, ys, *, offset: float = 1.0,
     st0 = {k: jnp.broadcast_to(v, (3,) + v.shape) for k, v in init_state.items()}
     S0 = {k: jnp.zeros((3, P) + v.shape) for k, v in init_state.items()}
     if disc_init is None:
-        wth0 = jnp.full((3, P), mu0d).at[:, -1].set(mu0b)
+        # Clipped INTO the family's box. A learning step clips, but none runs on a
+        # warmup or missing-observation step, so an unclipped start stayed in
+        # force there: the diff-AR coefficient (box [0.999, 0.99999]) was
+        # discounted at 0.95 through a late launcher's leading NaN and its 1e-16
+        # pin decayed to O(0.05). A no-op for every default box, which contains
+        # logit(0.95) / logit(0.99).
+        wth0 = jnp.clip(jnp.full((3, P), mu0d).at[:, -1].set(mu0b), lo, hi)
     else:
         # THIS family's starting discounts, ``(P,)`` in logit space -- the
         # rolling analogue of grid_stream_static's per-family disc_init. A block
@@ -666,7 +792,8 @@ def run_cell(model: GridModel, init_state, ys, *, offset: float = 1.0,
             model=model, offsets=offsets, lo=lo, hi=hi,
             use_ls=use_ls, mi=mi, upd=upd, lr_level=lr_level, lr_worker=lr_worker,
             b1=b1, b2=b2, disc_prior=disc_prior, couple_sd=couple_sd,
-            seasonal_prior=seasonal_prior, regression_prior=regression_prior)
+            seasonal_prior=seasonal_prior, regression_prior=regression_prior,
+            lr_decay=lr_decay, lr_floor=lr_floor)
         if h:
             ns, c_n, wth_n = new_carry[0], new_carry[2], new_carry[5]
             # h-step origin forecast per wingman from the POST-update state + next
@@ -791,12 +918,17 @@ def _grid_model(comps, var_power, decouple_trend: bool = False,
     n_regs = sum(c.state_dim for c in comps if getattr(c, "is_regression", False))
     reg_offset = sum(c.state_dim for c in comps
                      if not getattr(c, "is_regression", False))
+    sparse = [c.lags for c in comps if getattr(c, "lags", None) is not None]
+    if sparse and len([c for c in comps if getattr(c, "is_regression", False)]) > 1:
+        raise NotImplementedError("a sparse AR(lags=...) tail must be the cell's "
+                                  "only regression component.")
     return GridModel(F=F, G=G, mc=mc, var_power=var_power,
                      state_to_block=jnp.asarray(s2b, dtype=int), n_blocks=b,
                      couple_growth=couple, damped=damped,
                      seasonal_mask=jnp.asarray(seasonal_mask),
                      n_regs=n_regs, reg_offset=reg_offset,
-                     regression_mask=jnp.asarray(regression_mask))
+                     regression_mask=jnp.asarray(regression_mask),
+                     ar_lags=tuple(sparse[0]) if sparse else None)
 
 
 def build_grid(period, dampings=DAMPINGS, var_powers=None, n_comps=None,
@@ -889,8 +1021,25 @@ def grid_init(components, ys, warmup: int, var_power: float = 1.0, nu0: float = 
     m0 = jnp.concatenate(m0b)
     C0 = _block_diag(*C0b)
     V0 = jnp.maximum(jnp.nanvar(jnp.asarray(yw)), 1e-6)
-    var_scale = var_scale_fn(m0 @ jnp.concatenate(Fb), var_power)   # dlm_core.py:237,256
+    f_static = m0 @ jnp.concatenate(Fb)
+    var_scale = var_scale_fn(f_static, var_power)   # dlm_core.py:237,256
     s0 = V0 / var_scale
+    if var_power != 1.0 and any(hasattr(c, "diff_lag") for c in components):
+        # A differenced-AR family (DLMAX.ffs.diff_ar): the static F has the AR
+        # tail at zero (its F row is the lags, supplied at filter time), so
+        # ``m0 . F`` is the DRIFT alone and a non-additive twin would start its
+        # obs scale ~(level/drift)^2 too wide. Its first one-step forecast is
+        # ``drift0 + y_0 * sum(phi0)`` (pre-sample lags filled with y_0), so scale
+        # by that. Written as a correction to s0, not V0 / var_scale(f0), so it is
+        # the exact arithmetic the FFS prototype ran.
+        off, ar_sum = 0, 0.0
+        for c in components:
+            if getattr(c, "is_regression", False):
+                ar_sum = ar_sum + jnp.sum(m0[off:off + c.state_dim])
+            off += c.state_dim
+        y0 = float(_ys[_fin[0]]) if _fin.size else 0.0
+        s0 = (s0 * var_scale_fn(f_static, var_power)
+              / var_scale_fn(f_static + y0 * ar_sum, var_power))
     ev, UC = jnp.linalg.eigh(C0)
     Z = jnp.sqrt(jnp.clip(ev, 1e-30, None))[:, None] * UC.T
     return {"m": m0, "Z": Z, "s": s0, "nu": jnp.asarray(nu0)}
@@ -1143,7 +1292,8 @@ def _pad_grid_model(model: GridModel, K: int, nb: int) -> GridModel:
                      state_to_block=stb, n_blocks=nb, inert_mask=inert,
                      couple_growth=model.couple_growth, damped=dmp,
                      seasonal_mask=sm, n_regs=model.n_regs,
-                     reg_offset=model.reg_offset, regression_mask=rm)
+                     reg_offset=model.reg_offset, regression_mask=rm,
+                     ar_lags=model.ar_lags)
 
 
 def _pad_grid_init(state, K: int):
@@ -1168,7 +1318,9 @@ def run_grid_rolling_batch(grid, ys, cutoffs, h, *, warmup: int = 0, offset: flo
                            regression_prior=None,
                            adapt_guard=ADAPT_GUARD_DEFAULT,
                            xs=None, xh=None, seed_lags=None,
-                           clip=None, disc_init=None):
+                           clip=None, disc_init=None,
+                           lr_level: float = 0.05, lr_worker: float = 0.05,
+                           lr_decay=None, lr_floor: float = 0.0):
     """Rolling backtest VMAPPED over a batch of SAME-LENGTH series (JAX-parallel). ``ys``:
     ``(q, T)`` online training data (already trimmed to ``L-h``). Each cell runs
     ``vmap(run_cell)`` over the ``q`` series; the hierarchical allocator is vmapped too;
@@ -1211,6 +1363,7 @@ def run_grid_rolling_batch(grid, ys, cutoffs, h, *, warmup: int = 0, offset: flo
     # already refuses a grid whose families disagree, so take it from the first.
     n_regs_ = int(padded[0].n_regs)
     reg_offset_ = int(padded[0].reg_offset)
+    ar_lags_ = padded[0].ar_lags
     # Per-family starting discounts, mapped over the family axis like Fs/Gs.
     # None -> a zero-width stand-in and the uniform 0.95 / beta 0.99 start.
     P_ = int(padded[0].n_params)
@@ -1238,12 +1391,15 @@ def run_grid_rolling_batch(grid, ys, cutoffs, h, *, warmup: int = 0, offset: flo
                           state_to_block=stb_, n_blocks=nb, inert_mask=in_,
                           couple_growth=cg_, damped=dm_, seasonal_mask=sm_,
                           adapt_guard=adapt_guard, n_regs=n_regs_,
-                          reg_offset=reg_offset_, regression_mask=rm_)
+                          reg_offset=reg_offset_, regression_mask=rm_,
+                          ar_lags=ar_lags_)
         return run_cell(model, init_, y_, warmup=warmup, h=h, cutoffs=cutoffs,
                         offset=offset, pdr=pdr, mdr=mdr, dma_c=dma_c,
                         additive_logscore=additive_logscore, disc_prior=disc_prior,
                         couple_sd=couple_sd, seasonal_prior=seasonal_prior,
                         regression_prior=regression_prior,
+                        lr_level=lr_level, lr_worker=lr_worker,
+                        lr_decay=lr_decay, lr_floor=lr_floor,
                         xs=xs_ if has[0] else None,
                         xh=xh_ if has[1] else None,
                         seed_lags=sl_ if has[2] else None,
@@ -1315,7 +1471,8 @@ def run_grid_rolling_batch(grid, ys, cutoffs, h, *, warmup: int = 0, offset: flo
 # hyperparams) is obs-independent and rebuilt on load; only the carry persists.
 # ===================================================================== #
 def grid_stream_static(grid, *, offset: float = 1.0, lr_level: float = 0.05,
-                       lr_worker: float = 0.05, adam_betas=(0.9, 0.99),
+                       lr_worker: float = 0.05, lr_decay=None, lr_floor: float = 0.0,
+                       adam_betas=(0.9, 0.99),
                        pdr=DMA_PDR, mdr=DMA_MDR, dma_c=DMA_C,
                        additive_logscore: bool = False, disc_prior=None,
                        learn_dma: bool = False, dma_prior=DMA_PRIOR, dma_lr=DMA_LR,
@@ -1365,6 +1522,7 @@ def grid_stream_static(grid, *, offset: float = 1.0, lr_level: float = 0.05,
         # in a block: they share one observation vector layout)
         "RMs": jnp.stack([p.regression_mask for p in padded]),
         "n_regs": int(padded[0].n_regs), "reg_offset": int(padded[0].reg_offset),
+        "ar_lags": padded[0].ar_lags,
         # the tail's MAP prior mean; unset -> anchor it like a seasonal
         "regression_prior": (seasonal_prior if regression_prior is None
                              else regression_prior),
@@ -1382,6 +1540,7 @@ def grid_stream_static(grid, *, offset: float = 1.0, lr_level: float = 0.05,
         "mi3": jnp.ones((3, 1), dtype=bool), "mi_h": mi_h,
         "upd": _dma_update(pdr, mdr, dma_c),
         "lr_level": lr_level, "lr_worker": lr_worker,
+        "lr_decay": lr_decay, "lr_floor": lr_floor,
         "b1": adam_betas[0], "b2": adam_betas[1],
         # SGDDMA: learn the family (hierarchical) forgetting rates online per series.
         "learn_dma": bool(learn_dma), "dma_prior": dma_prior, "dma_lr": dma_lr,
@@ -1419,8 +1578,13 @@ def grid_stream_carry0(grid, static, ys, warmup: int, wing_centre=None,
     # compiled. The wing CENTRE starts at block 0's value, since block 0 is the
     # wing-searched one.
     if S.get("disc_init") is None:
-        wth_f = jnp.broadcast_to(
-            jnp.full((3, P), S["mu0d"]).at[:, -1].set(S["mu0b"]), (nf, 3, P))
+        # Clipped into each family's box, as on the batch path (run_cell): the
+        # start is in force until the first LEARNING step, which never comes on
+        # warmup or missing-observation steps. See the note there.
+        wth_f = jnp.clip(
+            jnp.broadcast_to(jnp.full((3, P), S["mu0d"]).at[:, -1].set(S["mu0b"]),
+                             (nf, 3, P)),
+            S["lo"][:, None, :], S["hi"][:, None, :])
         c0_f = jnp.full((nf,), S["mu0d"])
     else:
         di = jnp.asarray(S["disc_init"])                                # (nf, P)
@@ -1457,7 +1621,8 @@ def _grid_stream_step(static, carry, yt, warm, xt=None):
         model = GridModel(F=F_, G=G_, mc=mc_, var_power=vp_, state_to_block=stb_,
                           n_blocks=S["nb"], inert_mask=in_, damped=dm_, seasonal_mask=sm_,
                           adapt_guard=S["adapt_guard"], n_regs=S["n_regs"],
-                          reg_offset=S["reg_offset"], regression_mask=rm_)
+                          reg_offset=S["reg_offset"], regression_mask=rm_,
+                          ar_lags=S.get("ar_lags"))
         uls = (jnp.where(vp_ == 1.0, S["use_ls_add"], S["use_ls"])
                if S["additive_logscore"] else S["use_ls"])
         return _wing_step(cc_one, y_s, warm, x_s, model=model, offsets=S["offsets"],
@@ -1465,7 +1630,8 @@ def _grid_stream_step(static, carry, yt, warm, xt=None):
                           upd=S["upd"], lr_level=S["lr_level"], lr_worker=S["lr_worker"],
                           b1=S["b1"], b2=S["b2"], disc_prior=S["disc_prior"],
                           seasonal_prior=S["seasonal_prior"],
-                          regression_prior=S["regression_prior"])
+                          regression_prior=S["regression_prior"],
+                          lr_decay=S.get("lr_decay"), lr_floor=S.get("lr_floor", 0.0))
     # xt: (q, n_regs) this step's regressor rows, or None for a structural grid.
     # Mapped over series like yt; SHARED across families, since every family in a
     # block sees the same exogenous row / the same lags.
@@ -1533,34 +1699,85 @@ def grid_stream_step(static, carry, yt, warm, xt=None, return_trace=False):
     return (carry, F, Q) if return_trace else carry
 
 
-def grid_stream_forecast(static, carry, h, xh=None, seed_lags=None):
+def _forecast_workers(S, F_, G_, mc_, vp_, stb_, in_, dm_, lo_, hi_, cc_one):
+    """``(model, states, thetas)`` for one family and series at the origin: the
+    three wingmen's filter states and the discount vectors a forecast uses --
+    the level placed at the DMA centre plus the wingman offsets, clipped to the
+    family's box. Shared by :func:`grid_stream_forecast` and
+    :func:`grid_origin_state` so the accessor cannot disagree with the
+    forecast about which discounts are in force."""
+    model = GridModel(F=F_, G=G_, mc=mc_, var_power=vp_, state_to_block=stb_,
+                      n_blocks=S["nb"], inert_mask=in_, damped=dm_,
+                      adapt_guard=S["adapt_guard"], n_regs=S["n_regs"],
+                      reg_offset=S["reg_offset"], ar_lags=S.get("ar_lags"))
+    st, _Sn, c, lm, lv, wth, wm, wv, alloc, t = cc_one
+    th_next = jax.nn.sigmoid(wth.at[:, 0].set(jnp.clip(c + S["offsets"],
+                                                       lo_[0], hi_[0])))
+    return model, st, th_next
+
+
+def grid_origin_state(static, carry):
+    """Every worker's :func:`origin_state` at the origin, plus the DMA weights.
+
+    Returns a dict. ``"state"`` holds the per-worker arrays laid out
+    ``(q, M, ...)`` -- series, then worker -- with worker ``i`` being family
+    ``i // 3``, wingman ``i % 3``, the same order as ``forecast``'s ``LOCc``
+    and ``Wc``. ``"Wc"`` is the ``(q, M)`` union DMA weights the forecast
+    combines with, and ``"n_regs"`` / ``"reg_offset"`` / ``"ar_lags"`` are the
+    regression tail's geometry, to pass to :func:`forecast_from_state` as
+    keywords.
+
+    Applying :func:`forecast_from_state` to ``state`` (indexed at one series
+    and worker) reproduces that worker's ``LOCc``/``QHc``/``NUc`` exactly,
+    because the grid's forecast is that function applied to the same state."""
+    S = static
+    cc, _hier, Wc = carry
+    q = Wc.shape[0]
+
+    def cell(F_, G_, mc_, vp_, stb_, in_, dm_, lo_, hi_, cc_one):
+        model, st, th_next = _forecast_workers(S, F_, G_, mc_, vp_, stb_, in_,
+                                               dm_, lo_, hi_, cc_one)
+        return vmap(lambda s_i, t_i: origin_state(model, s_i, t_i))(st, th_next)
+
+    over_series = vmap(cell, in_axes=(None,) * 9 + (0,))
+    over_families = vmap(over_series, in_axes=(0,) * 10)
+    out = over_families(S["Fs"], S["Gs"], S["MCs"], S["VPs"], S["STBs"],
+                        S["INs"], S["DMs"], S["lo"], S["hi"], cc)
+    # (nf, q, 3, ...) -> (q, nf*3, ...): series first, worker = family*3 + wingman
+    state = jax.tree_util.tree_map(
+        lambda a: jnp.moveaxis(a, 0, 1).reshape((q, S["M"]) + a.shape[3:]), out)
+    return {"state": state, "Wc": Wc,
+            "n_regs": int(S["n_regs"]), "reg_offset": int(S["reg_offset"]),
+            "ar_lags": S.get("ar_lags")}
+
+
+def grid_stream_forecast(static, carry, h, xh=None, seed_lags=None, xh_var=None):
     """h-step forecast from a streaming carry (no re-filtering). Returns
-    ``(loc, sd)`` ``(q, h)`` plus the per-worker predictives for the union DMA."""
+    ``(loc, sd)`` ``(q, h)`` plus the per-worker predictives for the union DMA.
+
+    ``xh_var`` ``(q, h, n_regs)``, alongside ``xh``, makes the exogenous rows
+    stochastic; see :func:`forecast_origin`."""
     from ..ffs_core import FFSPredictive, _combined_predictive_sd
     S = static
     cc, _hier, Wc = carry
     q = Wc.shape[0]
 
     def fc_cell(F_, G_, mc_, vp_, stb_, in_, dm_, lo_, hi_, cc_one, xh_one,
-                sl_one):
-        model = GridModel(F=F_, G=G_, mc=mc_, var_power=vp_, state_to_block=stb_,
-                          n_blocks=S["nb"], inert_mask=in_, damped=dm_,
-                          adapt_guard=S["adapt_guard"], n_regs=S["n_regs"],
-                          reg_offset=S["reg_offset"])
-        st, _Sn, c, lm, lv, wth, wm, wv, alloc, t = cc_one
-        th_next = jax.nn.sigmoid(wth.at[:, 0].set(jnp.clip(c + S["offsets"],
-                                                           lo_[0], hi_[0])))
+                sl_one, xv_one):
+        model, st, th_next = _forecast_workers(S, F_, G_, mc_, vp_, stb_, in_,
+                                               dm_, lo_, hi_, cc_one)
         return vmap(lambda s_i, t_i: forecast_origin(
-            model, s_i, t_i, h, xh_one, sl_one))(st, th_next)
+            model, s_i, t_i, h, xh_one, sl_one, xv_one))(st, th_next)
     # xh: (q, h, n_regs) future EXOGENOUS rows; seed_lags: (q, n_regs) the known
     # observations seeding an AUTOREGRESSIVE tail. Both per series, None -> the
     # static-F path.
     xh_ax = None if xh is None else 0
     sl_ax = None if seed_lags is None else 0
-    fc_s = vmap(fc_cell, in_axes=(None,) * 9 + (0, xh_ax, sl_ax))  # over series
-    fc_f = vmap(fc_s, in_axes=(0,) * 10 + (None, None))            # over families
+    xv_ax = None if xh_var is None else 0
+    fc_s = vmap(fc_cell, in_axes=(None,) * 9 + (0, xh_ax, sl_ax, xv_ax))  # over series
+    fc_f = vmap(fc_s, in_axes=(0,) * 10 + (None, None, None))      # over families
     LOC, QH, NU = fc_f(S["Fs"], S["Gs"], S["MCs"], S["VPs"], S["STBs"], S["INs"],
-                       S["DMs"], S["lo"], S["hi"], cc, xh, seed_lags)
+                       S["DMs"], S["lo"], S["hi"], cc, xh, seed_lags, xh_var)
     LOCc = jnp.moveaxis(LOC, 0, 1).reshape(q, S["M"], h)
     QHc = jnp.moveaxis(QH, 0, 1).reshape(q, S["M"], h)
     NUc = jnp.moveaxis(NU, 0, 1).reshape(q, S["M"])

@@ -323,3 +323,46 @@ def test_fourier_multiplicative_non_bool_in_list_rejected():
             disc_rate=0.95,
             multiplicative=[0, 1],  # ints, not bools
         )
+
+
+# --------------------------------------------------------------------------
+# LocalTrend.multiplicative: refused until a real multiplicative trend exists
+# --------------------------------------------------------------------------
+# The flag marked the trend slot multiplicative in F_fn, but the trend's F
+# entry is 0, so it changed nothing (filter and forecasts were bitwise
+# identical with it on or off) while setting mult_comps, which marks the
+# model approximate to the smoother. A multiplicative trend needs a
+# state-dependent G in the time update, which is not implemented.
+
+@pytest.mark.parametrize("flag", [True, [False, True], [True]])
+def test_local_trend_multiplicative_is_refused(flag):
+    from DLMAX.ffs.dlm_builder import LocalTrend
+    with pytest.raises(NotImplementedError, match="state-dependent G"):
+        LocalTrend(name="trend", disc_rate=0.95, multiplicative=flag)
+
+
+@pytest.mark.parametrize("flag", [False, [False]])
+def test_local_trend_additive_is_still_accepted(flag, init_data):
+    from DLMAX.ffs.dlm_builder import DLM, LocalTrend
+    t = LocalTrend(name="trend", disc_rate=0.95, damping=0.95, multiplicative=flag)
+    dlm = DLM(family="Gaussian", n_series=init_data.shape[1])
+    dlm.add_component(t).set_error()
+    model = (dlm.compile_universe(init_data, h=4)[0] if isinstance(flag, list)
+             else dlm.compile(init_data, h=4))
+    if isinstance(model, dict):
+        model = next(iter(model.values()))
+    assert not np.any(np.asarray(model.mult_comps))
+
+
+def test_the_trend_flag_was_a_no_op_in_the_observation_function():
+    """Why it is refused rather than fixed in F: with the trend's F entry 0,
+    marking it multiplicative leaves f and its gradient unchanged."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    from DLMAX.dlm_core import F_fn, F_grad
+    F, a = jnp.array([1.0, 0.0]), jnp.array([100.0, 3.0])
+    off, on = jnp.zeros(2), jnp.array([0.0, 1.0])
+    assert float(F_fn(F, a, off, 1 - off)) == float(F_fn(F, a, on, 1 - on))
+    np.testing.assert_array_equal(np.asarray(F_grad(F, a, off, 1 - off)),
+                                  np.asarray(F_grad(F, a, on, 1 - on)))

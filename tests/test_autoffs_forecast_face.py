@@ -75,14 +75,14 @@ def test_one_shot_forecast_is_gone_with_a_migration_hint():
         m.forecast(df)
 
 
-def test_predict_is_a_deprecated_alias_of_forecast():
-    """``predict`` still works, warns, and returns exactly what forecast does."""
-    df = _panel()
-    m = AutoFFS(season_length=SEASON, warmup=SEASON).fit(df)
-    want = m.forecast(h=H)
-    with pytest.warns(DeprecationWarning, match="use forecast"):
-        got = m.predict(h=H)
-    pd.testing.assert_frame_equal(got, want)
+def test_predict_is_removed_and_does_not_fall_through_to_StaticFFS():
+    """Deprecated in 0.2.0, removed in 0.4.0. ``StaticFFS`` has a ``predict``
+    of its own that reads state this class never fills, so simply deleting the
+    alias would have exposed that one instead of removing the name."""
+    m = AutoFFS(season_length=SEASON, warmup=SEASON).fit(_panel())
+    assert not hasattr(m, "predict")
+    with pytest.raises(AttributeError, match="use forecast"):
+        m.predict(h=H)
 
 
 def test_forecast_does_not_move_the_state():
@@ -133,11 +133,26 @@ def test_update_is_equivalent_to_fitting_the_whole_history(tmp_path):
     full = _panel(t=T + 4)
     hist = full.groupby("unique_id", group_keys=False).head(T)
     new = full.groupby("unique_id", group_keys=False).tail(4)
+    one = (AutoFFS(season_length=SEASON, warmup=SEASON, diff_ar=False)
+           .fit(full).forecast(h=H))
+    two = (AutoFFS(season_length=SEASON, warmup=SEASON, diff_ar=False)
+           .fit(hist).update(new).forecast(h=H))
+    np.testing.assert_allclose(one["AutoFFS"].to_numpy(),
+                               two["AutoFFS"].to_numpy(), rtol=0, atol=0)
+
+
+def test_update_matches_fit_on_the_two_block_default(tmp_path):
+    """The same for the default [wing, diff-AR]. Not bitwise: on the multi-block
+    path the union replays the update row by row where the fit scans, which moves
+    the last digit (~1e-15 relative) and nothing more."""
+    full = _panel(t=T + 4)
+    hist = full.groupby("unique_id", group_keys=False).head(T)
+    new = full.groupby("unique_id", group_keys=False).tail(4)
     one = AutoFFS(season_length=SEASON, warmup=SEASON).fit(full).forecast(h=H)
     two = (AutoFFS(season_length=SEASON, warmup=SEASON)
            .fit(hist).update(new).forecast(h=H))
     np.testing.assert_allclose(one["AutoFFS"].to_numpy(),
-                               two["AutoFFS"].to_numpy(), rtol=0, atol=0)
+                               two["AutoFFS"].to_numpy(), rtol=1e-12, atol=0)
 
 
 # --------------------------------------------------------------------------

@@ -61,7 +61,7 @@ def test_builder_matches_the_config_route_bit_for_bit(tmp_path):
     df = _panel()
     cfg_uni = AutoFFSUniverse.create(
         str(tmp_path / "cfg"), season_length=PERIOD, warmup=WARMUP,
-        grid_var_powers=VP)
+        grid_var_powers=VP, diff_ar=False)
     cfg_uni.fit(df, freq="D", h_template=H)
 
     bld_uni = AutoFFSUniverse.create(
@@ -106,7 +106,8 @@ def test_update_through_a_reopen_matches_the_config_route(tmp_path):
 
     pc, pb = str(tmp_path / "cfg"), str(tmp_path / "bld")
     AutoFFSUniverse.create(pc, season_length=PERIOD, warmup=WARMUP,
-                           grid_var_powers=VP).fit(head, freq="D", h_template=H)
+                           grid_var_powers=VP, diff_ar=False).fit(head, freq="D",
+                                                                 h_template=H)
     AutoFFSUniverse.create(pb, season_length=PERIOD, warmup=WARMUP,
                            block_builder=m5_wing_blocks).fit(head, freq="D",
                                                              h_template=H)
